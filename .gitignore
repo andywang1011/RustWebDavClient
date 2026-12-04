@@ -1,0 +1,47 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local connection profiles (created at %APPDATA%/WebDAVClient, never commit a copy)
+connections.json
+config.json
+*.credential
+*.secret
+
+# Credentials and keys
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.p12
+*.p8
+*.asc
+id_rsa*
+
+# Binaries and native libraries
+*.exe
+*.dll
+*.lib
+*.a
+*.o
+*.obj
+*.pdb
+*.dSYM/
+
+# Logs, caches and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
+.cache/
+
+# Editor and tool metadata (kept on disk, not versioned)
+.workbuddy/
+.idea/
+.vscode/

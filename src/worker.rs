@@ -1,0 +1,201 @@
+//! Background job runner.
+//!
+//! cpui is immediate-mode: the UI is a pure function of application state.
+//! Network calls therefore run on one dedicated thread and report back through
+//! an mpsc channel, waking the event loop with `Waker` so the next frame picks
+//! up the result. No locks are shared with the UI thread.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use cpui::Waker;
+
+use crate::webdav::{ConnectionProfile, DavClient, DavItem};
+
+/// A single unit of remote work.
+pub enum Job {
+    Connect(ConnectionProfile),
+    List {
+        client: Arc<DavClient>,
+        path: String,
+    },
+    Download {
+        id: u64,
+        client: Arc<DavClient>,
+        remote: String,
+        local: PathBuf,
+    },
+    Upload {
+        id: u64,
+        client: Arc<DavClient>,
+        remote: String,
+        local: PathBuf,
+    },
+    Mkdir {
+        client: Arc<DavClient>,
+        path: String,
+    },
+    Delete {
+        client: Arc<DavClient>,
+        path: String,
+    },
+    Rename {
+        client: Arc<DavClient>,
+        from: String,
+        to: String,
+    },
+}
+
+/// What a job reports back. `id` correlates progress with the active transfer.
+pub enum Event {
+    Connected {
+        result: Result<Arc<DavClient>, String>,
+        listing: Option<Result<Vec<DavItem>, String>>,
+    },
+    Listed(Result<Vec<DavItem>, String>),
+    Downloaded {
+        result: Result<PathBuf, String>,
+        local: PathBuf,
+    },
+    Uploaded {
+        result: Result<(), String>,
+        name: String,
+    },
+    Mutated {
+        result: Result<(), String>,
+        message: String,
+    },
+    Progress {
+        id: u64,
+        done: u64,
+        total: u64,
+    },
+}
+
+/// Handle held by the application. `drain` is called from `App::update`.
+pub struct Worker {
+    jobs: Sender<Job>,
+    events: Receiver<Event>,
+    next_id: u64,
+}
+
+impl Worker {
+    pub fn new(waker: Waker) -> Self {
+        let (jobs, incoming) = channel::<Job>();
+        let (events, receiver) = channel::<Event>();
+
+        std::thread::Builder::new()
+            .name("webdav-worker".into())
+            .spawn(move || {
+                while let Ok(job) = incoming.recv() {
+                    let output = execute(job, &events);
+                    if let Some(event) = output {
+                        let _ = events.send(event);
+                    }
+                    waker.wake();
+                }
+            })
+            .expect("failed to spawn worker thread");
+
+        Self {
+            jobs,
+            events: receiver,
+            next_id: 0,
+        }
+    }
+
+    pub fn submit(&mut self, job: Job) {
+        let _ = self.jobs.send(job);
+    }
+
+    pub fn drain(&self) -> Vec<Event> {
+        self.events.try_iter().collect()
+    }
+
+    /// Allocate a monotonic id for a progress-bearing transfer.
+    pub fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+}
+
+fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
+    match job {
+        Job::Connect(profile) => {
+            let result = DavClient::connect(&profile);
+            match result {
+                Ok(client) => {
+                    let listing = client.list("/", 1).map_err(|e| e.to_string());
+                    Some(Event::Connected {
+                        result: Ok(Arc::new(client)),
+                        listing: Some(listing),
+                    })
+                }
+                Err(err) => Some(Event::Connected {
+                    result: Err(err.to_string()),
+                    listing: None,
+                }),
+            }
+        }
+        Job::List { client, path } => {
+            let result = client.list(&path, 1).map_err(|e| e.to_string());
+            Some(Event::Listed(result))
+        }
+        Job::Download {
+            id,
+            client,
+            remote,
+            local,
+        } => {
+            let result = client
+                .download(&remote, &local, |done, total| {
+                    let _ = events.send(Event::Progress { id, done, total });
+                })
+                .map_err(|e| e.to_string());
+            Some(Event::Downloaded {
+                result: result.map(|_| local.clone()),
+                local,
+            })
+        }
+        Job::Upload {
+            id,
+            client,
+            remote,
+            local,
+        } => {
+            let name = local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| remote.clone());
+            let result = client
+                .upload(&remote, &local, |done, total| {
+                    let _ = events.send(Event::Progress { id, done, total });
+                })
+                .map_err(|e| e.to_string());
+            Some(Event::Uploaded { result, name })
+        }
+        Job::Mkdir { client, path } => {
+            let name = path.clone();
+            let result = client.mkdir(&path).map_err(|e| e.to_string());
+            Some(Event::Mutated {
+                result,
+                message: format!("已创建文件夹 “{name}”"),
+            })
+        }
+        Job::Delete { client, path } => {
+            let name = path.clone();
+            let result = client.delete(&path).map_err(|e| e.to_string());
+            Some(Event::Mutated {
+                result,
+                message: format!("已删除 “{name}”"),
+            })
+        }
+        Job::Rename { client, from, to } => {
+            let message = format!("已重命名为 “{to}”");
+            let result = client.move_to(&from, &to, false).map_err(|e| e.to_string());
+            Some(Event::Mutated { result, message })
+        }
+    }
+}
