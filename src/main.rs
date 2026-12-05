@@ -1,9 +1,8 @@
-//! WebDAV Client — a clean desktop client built with cpui.
+//! WebDAV Client — a desktop WebDAV client built with Rust and cpui.
 //!
-//! The application is a faithful, Rust-native reimplementation of the
-//! protocol features exposed by saguiitay/WebDAVClient: browsing collections
-//! with PROPFIND, uploading/downloading files, and the common file-management
-//! verbs (MKCOL / DELETE / COPY / MOVE).
+//! It browses collections with PROPFIND, transfers files with streaming
+//! GET/PUT, and exposes the common WebDAV verbs (MKCOL / DELETE / COPY / MOVE).
+//! WebDAV services can be mounted as Windows network drives through WinFsp.
 
 // A GUI application must not create a console window at startup. Keep the
 // console for `cargo test` so test harness output remains visible.
@@ -11,7 +10,10 @@
 
 mod app;
 mod config;
+mod crypto;
 mod diag;
+mod logging;
+mod message_window;
 mod mount;
 mod task;
 mod ui;
@@ -24,8 +26,21 @@ use crate::app::ClientApp;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A standalone cpui window used by headless/GUI-less paths to show a
+    // message without a Win32 MessageBox. Highest priority: it is internal
+    // and must never be mistaken for a GUI or mount invocation.
+    if let Some((kind, title, message)) = notify_args(&args) {
+        if let Err(error) = message_window::run(&title, &message, kind) {
+            // The window itself failed; falling back to a native box would
+            // defeat the point, so keep the diagnostic in the unified log.
+            diag::log_info(&format!(
+                "ERROR [消息窗口] 无法显示：{error}；标题={title}；内容={message}"
+            ));
+        }
+        return;
+    }
     // One-shot maintenance commands: register/remove the logon task. They
-    // report via a message box because the binary has no console.
+    // report via a cpui message window because the binary has no console.
     if args.iter().any(|arg| arg == "--install-task") {
         match task::install() {
             Ok(message) => diag::show_info("WebDAV Client", &message),
@@ -43,7 +58,10 @@ fn main() {
     // Headless mode takes precedence over the GUI: a scheduled task may
     // inherit extra arguments, and there is no GUI to report a conflict.
     if autostart_requested(&args) {
-        std::process::exit(mount::autostart::run());
+        // The supervisor owns this process for the rest of the session; it
+        // only returns when a second instance was already running.
+        mount::autostart::run();
+        return;
     }
     if let Some(request) = mount_args(&args) {
         let config = config::load();
@@ -67,7 +85,8 @@ fn main() {
         };
         let profile = profile.clone();
         if let Err(error) = mount::run_mount(&profile_id, &profile, &request.drive) {
-            diag::show_error("WebDAV Client", &format!("挂载失败：{error}"));
+            let title = mount_error_title(&error);
+            diag::show_error(title, &format!("挂载失败：{error}"));
             std::process::exit(1);
         }
         return;
@@ -77,6 +96,32 @@ fn main() {
         diag::show_error("WebDAV Client", &format!("界面启动失败：{error}"));
         std::process::exit(1);
     }
+}
+
+/// A precise title for a mount failure. `run_mount` returns a string, but the
+/// startup PROPFIND error is generated from `DavError::Http` and always carries
+/// the HTTP status, so an auth rejection can be named instead of hiding behind
+/// a generic "mount failed".
+fn mount_error_title(error: &str) -> &'static str {
+    if error.contains("HTTP 401") || error.contains("HTTP 403") {
+        "用户名或密码错误"
+    } else if error.contains("网络连接失败") || error.contains("连接服务器失败") {
+        "服务器不可达"
+    } else {
+        "挂载失败"
+    }
+}
+
+/// Parse `--notify <kind> <title> <message>` for the standalone message window.
+/// `kind` is one of `info` / `error` / `warning`. Missing arguments are ignored
+/// so a partial invocation falls through to the normal GUI.
+fn notify_args(args: &[String]) -> Option<(message_window::MessageKind, String, String)> {
+    let index = args.iter().position(|arg| arg == "--notify")?;
+    let kind =
+        message_window::MessageKind::parse(args.get(index + 1).map(String::as_str).unwrap_or(""));
+    let title = args.get(index + 2)?.clone();
+    let message = args.get(index + 3)?.clone();
+    Some((kind, title, message))
 }
 
 /// True when the scheduled-task entry point was requested.
@@ -130,8 +175,8 @@ fn run_gui() -> Result<(), cpui::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MountArgs, autostart_requested, mount_args};
-    use crate::task;
+    use super::{MountArgs, autostart_requested, mount_args, mount_error_title, notify_args};
+    use crate::{message_window::MessageKind, task};
 
     #[test]
     fn app_icon_decodes() {
@@ -180,6 +225,42 @@ mod tests {
         ])));
         assert!(!autostart_requested(&args(&["--mount", "X:"])));
         assert!(!autostart_requested(&args(&[])));
+    }
+
+    #[test]
+    fn mount_error_title_names_auth_and_network_failures() {
+        assert_eq!(
+            mount_error_title("连接服务器失败：PROPFIND 失败：HTTP 401 Unauthorized"),
+            "用户名或密码错误"
+        );
+        assert_eq!(
+            mount_error_title("连接服务器失败：PROPFIND 失败：HTTP 403 Forbidden"),
+            "用户名或密码错误"
+        );
+        assert_eq!(
+            mount_error_title("连接服务器失败：网络连接失败：connection refused"),
+            "服务器不可达"
+        );
+        assert_eq!(mount_error_title("WinFsp 初始化失败：xyz"), "挂载失败");
+    }
+
+    #[test]
+    fn notify_args_parses_kind_title_and_message() {
+        let parsed = notify_args(&args(&[
+            "--notify",
+            "error",
+            "挂载失败",
+            "HTTP 401 Unauthorized",
+        ]));
+        assert_eq!(
+            parsed,
+            Some((
+                MessageKind::Error,
+                "挂载失败".into(),
+                "HTTP 401 Unauthorized".into()
+            ))
+        );
+        assert!(notify_args(&args(&["--notify", "info"])).is_none());
     }
 
     #[test]

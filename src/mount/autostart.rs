@@ -1,20 +1,28 @@
-//! Headless startup supervisor for `--autostart`.
+//! Resident supervisor for `--autostart`.
 //!
 //! The Windows Task Scheduler starts this mode at logon. It never creates a
-//! window or a dialog: its only output is `autostart.log`. Its job is to wait
-//! until the WebDAV servers are actually reachable, then hand each service to
-//! the normal `spawn_mount` subprocess. Once every service is handled the
-//! supervisor exits; the mount subprocesses keep running on their own.
+//! window or dialog: its only output is the shared dated log. Unlike a one-shot
+//! orchestrator it stays alive for the whole user session, watching every
+//! `auto_mount` service. A mount subprocess that dies unexpectedly is restarted
+//! with exponential back-off; a stop initiated by the GUI writes a suppression
+//! marker first and is never mistaken for a crash.
 
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::thread;
+use std::collections::{HashMap, HashSet};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::config::{self, Config};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use crate::config;
 use crate::diag;
 use crate::webdav::{ConnectionProfile, DavClient};
 
+use super::signal;
+use super::spawn_mount_child;
 use super::status::{self, MountState, MountStatus};
 
 /// Per-probe HTTP timeout. `DavClient::connect` allows 120s; that is far too
@@ -28,11 +36,29 @@ const RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(40),
     Duration::from_secs(60),
 ];
+/// A child that dies during startup (before confirming `mounted`) is retried
+/// quickly: repeated forced kills leave WinFsp briefly unable to accept a new
+/// host, and a multi-minute exponential back-off would stall recovery.
+const STARTUP_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(5),
+];
 /// Give up waiting for the network after ten minutes.
 const TOTAL_BUDGET: Duration = Duration::from_secs(600);
 /// How long to wait for the spawned mount process to publish its result.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIRM_POLL: Duration = Duration::from_millis(500);
+/// How often the supervisor reloads config to add or retire watchers.
+const CONFIG_POLL: Duration = Duration::from_secs(5);
+/// Poll interval for children we cannot `wait()` on, and for suspended watches.
+const WATCH_POLL: Duration = Duration::from_secs(2);
+/// Grace period before an all-idle supervisor exits. Long enough to absorb a
+/// quick unmount-then-remount, short enough to release the exe for upgrades.
+const IDLE_EXIT_DELAY: Duration = Duration::from_secs(30);
+
+type SharedProfiles = Arc<Mutex<Vec<ConnectionProfile>>>;
 
 /// One JSON line per event. `id`, `attempt` and `pid` are optional so every
 /// record has the same shape and can be parsed with one schema.
@@ -53,17 +79,90 @@ fn retry_delay(attempt: u32) -> Duration {
     RETRY_DELAYS[index]
 }
 
+/// Sleep in short slices so a stop request does not wait out a 60s back-off.
+fn sleep_or_stop(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(250)));
+    }
+}
+
+/// Advance the attempt counter and wait before starting again.
+fn backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str) -> bool {
+    *attempt += 1;
+    let delay = retry_delay(*attempt);
+    log_event(
+        "backoff",
+        Some(id),
+        &format!("{reason}；{delay:?} 后重试"),
+        Some(*attempt),
+        None,
+    );
+    sleep_or_stop(delay, stop)
+}
+
+/// Retry a process that never reached `mounted`. Kept separate from the
+/// long back-off used for network waits and genuine runtime crashes.
+fn startup_backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str) -> bool {
+    *attempt += 1;
+    let index = (attempt.saturating_sub(1) as usize).min(STARTUP_RETRY_DELAYS.len() - 1);
+    let delay = STARTUP_RETRY_DELAYS[index];
+    log_event(
+        "backoff",
+        Some(id),
+        &format!("{reason}；{delay:?} 后重试"),
+        Some(*attempt),
+        None,
+    );
+    sleep_or_stop(delay, stop)
+}
+
+/// Outcome of the boot-time reachability probe.
+enum NetworkWait {
+    /// Service answered a real WebDAV PROPFIND.
+    Ready,
+    /// Watch was asked to stop.
+    Stopped,
+    /// Credentials were rejected (401/403). Retrying would bombard the server
+    /// with bad logins and can get our IP blocked, so the caller must suspend
+    /// until the credentials change.
+    AuthFailed(String),
+    /// The service stayed unreachable until the total budget ran out.
+    Timeout,
+}
+
 /// Wait until one service answers a real WebDAV PROPFIND, backing off between
-/// attempts. Returns false only after the total budget is exhausted.
-fn wait_for_network(id: &str, profile: &ConnectionProfile) -> bool {
+/// attempts. Authentication failures are reported immediately and never
+/// retried here: only a network/service problem earns a backoff.
+fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) -> NetworkWait {
     let started = Instant::now();
     let mut attempt = 0u32;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return NetworkWait::Stopped;
+        }
         attempt += 1;
         match DavClient::probe(profile, PROBE_TIMEOUT) {
             Ok(()) => {
                 log_event("probe_ok", Some(id), "服务可达", Some(attempt), None);
-                return true;
+                return NetworkWait::Ready;
+            }
+            Err(error) if error.is_auth() => {
+                log_event(
+                    "probe_auth_failed",
+                    Some(id),
+                    &format!("认证失败，停止重试：{error}"),
+                    Some(attempt),
+                    None,
+                );
+                return NetworkWait::AuthFailed(error.to_string());
             }
             Err(error) => {
                 if started.elapsed() >= TOTAL_BUDGET {
@@ -74,7 +173,7 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile) -> bool {
                         Some(attempt),
                         None,
                     );
-                    return false;
+                    return NetworkWait::Timeout;
                 }
                 let delay = retry_delay(attempt);
                 log_event(
@@ -84,10 +183,26 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile) -> bool {
                     Some(attempt),
                     None,
                 );
-                thread::sleep(delay);
+                if !sleep_or_stop(delay, stop) {
+                    return NetworkWait::Stopped;
+                }
             }
         }
     }
+}
+
+/// A fingerprint of everything that affects authentication. When it changes,
+/// a previously blocked service is worth one fresh attempt; until then no bad
+/// credentials are sent again.
+fn credential_fingerprint(profile: &ConnectionProfile) -> String {
+    format!(
+        "{}|{:?}|{}|{}|{}",
+        profile.url.trim(),
+        profile.auth,
+        profile.username,
+        profile.password,
+        profile.token
+    )
 }
 
 /// A live `mounted` or `starting` record means another process already owns
@@ -102,27 +217,23 @@ fn mount_active(status: &MountStatus, now: u64, probe: status::ProcessProbe) -> 
     }
 }
 
-fn already_mounted(id: &str) -> bool {
-    let Some(status) = status::read_status(id) else {
-        return false;
-    };
-    mount_active(&status, status::now_secs(), status::process_alive)
-}
-
 /// Drive conflict check mirrors the GUI's three-level rule: config, live
 /// mount status, then system drives. A service's own drive never conflicts.
-fn drive_conflict(id: &str, profile: &ConnectionProfile, config: &Config) -> Option<String> {
+fn drive_conflict(
+    id: &str,
+    profile: &ConnectionProfile,
+    profiles: &[ConnectionProfile],
+) -> Option<String> {
     let Some(ch) = config::valid_letter(&profile.drive) else {
         return Some("未指定有效盘符".into());
     };
-    if config
-        .profiles
+    if profiles
         .iter()
         .any(|p| p.id != id && config::valid_letter(&p.drive) == Some(ch))
     {
         return Some(format!("盘符 {} 已被其他服务配置", profile.drive));
     }
-    let known: HashSet<String> = config.profiles.iter().map(|p| p.id.clone()).collect();
+    let known: HashSet<String> = profiles.iter().map(|p| p.id.clone()).collect();
     if status::scan_mounts(&known, status::now_secs(), status::process_alive)
         .iter()
         .any(|s| s.profile_id != id && config::valid_letter(&s.drive) == Some(ch))
@@ -156,66 +267,376 @@ fn confirmation(
     }
 }
 
-/// Poll the status file until our own child reports `mounted` or `failed`.
-fn wait_for_mounted(id: &str, expected_pid: u32) -> bool {
+enum ChildOutcome {
+    /// Mount confirmed. `Option<String>` is the failure reason when false.
+    Confirmed(Option<String>),
+    Exited(Option<i32>),
+    TimedOut,
+    Stopped,
+}
+
+impl ChildOutcome {
+    /// Whether the failure was an auth rejection, which must not be retried.
+    fn is_auth_failure(&self) -> bool {
+        match self {
+            Self::Confirmed(Some(error)) => mount_error_is_auth(error),
+            _ => false,
+        }
+    }
+}
+
+/// Recognise an HTTP 401/403 in a mount failure message. `run_mount` formats
+/// startup PROPFIND errors as `连接服务器失败：PROPFIND 失败：HTTP 401 ...`,
+/// so this is the last line of defence for a service whose credentials were
+/// rejected after the boot probe succeeded.
+fn mount_error_is_auth(error: &str) -> bool {
+    error.contains("HTTP 401") || error.contains("HTTP 403")
+}
+
+/// Watch the child we spawned: confirm its result from the status file while
+/// also noticing an early exit. A crash must not wait out the 30s confirm
+/// timeout — `try_wait` detects it on the first poll.
+fn wait_for_result(id: &str, child: &mut Child, stop: &AtomicBool) -> ChildOutcome {
+    let pid = child.id();
     let deadline = Instant::now() + CONFIRM_TIMEOUT;
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return ChildOutcome::Stopped;
+        }
+        if let Ok(Some(exit)) = child.try_wait() {
+            return ChildOutcome::Exited(exit.code());
+        }
         let now = status::now_secs();
-        if let Some(status) = status::read_status(id) {
-            match confirmation(&status, expected_pid, now, status::process_alive) {
-                Some(true) => {
-                    log_event("mounted", Some(id), "挂载已确认", None, Some(expected_pid));
-                    return true;
-                }
+        if let Some(record) = status::read_status(id) {
+            match confirmation(&record, pid, now, status::process_alive) {
+                Some(true) => return ChildOutcome::Confirmed(None),
                 Some(false) => {
-                    let error = status.error.unwrap_or_else(|| "未知错误".into());
-                    log_event("failed", Some(id), &error, None, Some(expected_pid));
-                    return false;
+                    let error = record.error.unwrap_or_else(|| "未知错误".into());
+                    log_event("failed", Some(id), &error, None, Some(pid));
+                    return ChildOutcome::Confirmed(Some(error));
                 }
                 None => {}
             }
         }
         if Instant::now() >= deadline {
-            log_event(
-                "confirm_timeout",
-                Some(id),
-                &format!("30 秒内未确认挂载结果（期望 PID {expected_pid}）"),
-                None,
-                Some(expected_pid),
-            );
-            return false;
+            return ChildOutcome::TimedOut;
         }
         thread::sleep(CONFIRM_POLL);
     }
 }
 
-fn mount_one(id: &str, profile: &ConnectionProfile, config: &Config) -> bool {
-    if !wait_for_network(id, profile) {
-        return false;
-    }
-    if already_mounted(id) {
-        log_event("skip", Some(id), "服务已挂载，跳过", None, None);
-        return true;
-    }
-    if let Some(reason) = drive_conflict(id, profile, config) {
-        log_event("conflict", Some(id), &reason, None, None);
-        return false;
-    }
-    let pid = match super::spawn_mount(id, &profile.drive) {
-        Ok(pid) => pid,
-        Err(error) => {
-            log_event("spawn_failed", Some(id), &error, None, None);
-            return false;
+/// Block until our child goes away, waking periodically to honour `stop`.
+/// Returning `None` means the watch was stopped; the child is left running
+/// because dropping a `Child` on Windows never terminates it.
+fn wait_child_exit(child: &mut Child, stop: &AtomicBool) -> Option<i32> {
+    loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            return exit.code();
         }
-    };
-    log_event(
-        "spawned",
-        Some(id),
-        &format!("已启动挂载进程 → {}", profile.drive),
-        None,
-        Some(pid),
-    );
-    wait_for_mounted(id, pid)
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        thread::sleep(WATCH_POLL);
+    }
+}
+
+enum ExternalExit {
+    Stopped,
+    Suppressed,
+    Crashed,
+}
+
+/// Watch a mount we did not spawn ourselves (mounted from the GUI, or left by
+/// a previous supervisor). Without a `Child` handle, liveness comes from the
+/// status file, so detection is one stale window slower than a child wait.
+fn wait_external_exit(id: &str, pid: u32, stop: &AtomicBool) -> ExternalExit {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return ExternalExit::Stopped;
+        }
+        let live = status::read_status(id).is_some_and(|record| {
+            record.pid == pid && mount_active(&record, status::now_secs(), status::process_alive)
+        });
+        if !live {
+            return if status::take_suppression(id, pid) {
+                ExternalExit::Suppressed
+            } else {
+                ExternalExit::Crashed
+            };
+        }
+        thread::sleep(WATCH_POLL);
+    }
+}
+
+/// Per-service supervisor. Owned by one thread for the whole time the service
+/// has `auto_mount` enabled.
+fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles: SharedProfiles) {
+    log_event("watch_start", Some(&id), "开始守护服务", None, None);
+    let mut attempt = 0u32;
+    // A GUI unmount is a deliberate act: do not start it again on our own.
+    // Publish it so the main loop can retire an entirely idle supervisor.
+    let mut suspended = false;
+    // Authentication failures (401/403) are never retried: repeated bad
+    // logins can get the IP blocked. Remember the credential set that failed
+    // and only try again after the user changes it.
+    let mut auth_blocked: Option<String> = None;
+    idle.store(false, Ordering::Relaxed);
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            log_event(
+                "watch_stop",
+                Some(&id),
+                "守护结束：自动挂载已关闭",
+                None,
+                None,
+            );
+            break;
+        }
+
+        // Re-read shared config every pass: a deleted service or a switched-off
+        // auto_mount must retire this watcher without restarting the process.
+        let profile = {
+            let guard = profiles.lock().unwrap();
+            guard.iter().find(|p| p.id == id).cloned()
+        };
+        let Some(profile) = profile else {
+            log_event("watch_stop", Some(&id), "守护结束：服务已删除", None, None);
+            break;
+        };
+
+        if suspended {
+            // A credential change is an explicit signal to retry a service
+            // blocked by 401/403. The supervisor reloads config every 5s, so
+            // this picks up a password edit made in the GUI.
+            if let Some(blocked) = &auth_blocked {
+                let fingerprint = credential_fingerprint(&profile);
+                if fingerprint != *blocked {
+                    log_event(
+                        "credentials_changed",
+                        Some(&id),
+                        "凭据已更新，恢复挂载尝试",
+                        None,
+                        None,
+                    );
+                    auth_blocked = None;
+                    suspended = false;
+                    idle.store(false, Ordering::Relaxed);
+                    attempt = 0;
+                }
+            }
+            let adopted = status::read_status(&id).and_then(|record| {
+                mount_active(&record, status::now_secs(), status::process_alive)
+                    .then_some(record.pid)
+            });
+            if let Some(pid) = adopted {
+                log_event(
+                    "adopted",
+                    Some(&id),
+                    "接管用户重新挂载的进程",
+                    None,
+                    Some(pid),
+                );
+                suspended = false;
+                idle.store(false, Ordering::Relaxed);
+                match wait_external_exit(&id, pid, &stop) {
+                    ExternalExit::Stopped => break,
+                    ExternalExit::Suppressed => {
+                        // The user unmounted a process we had adopted. Honour
+                        // that intent: suspend instead of remounting at once,
+                        // and report idle so an all-idle supervisor can exit.
+                        attempt = 0;
+                        suspended = true;
+                        idle.store(true, Ordering::Relaxed);
+                    }
+                    ExternalExit::Crashed => {
+                        if !backoff(&id, &mut attempt, &stop, "接管的挂载已退出") {
+                            break;
+                        }
+                    }
+                }
+            } else if !sleep_or_stop(WATCH_POLL, &stop) {
+                break;
+            }
+            continue;
+        }
+
+        // An already-live mount belongs to the user or a previous supervisor;
+        // never spawn a second process for the same drive.
+        if let Some(record) = status::read_status(&id)
+            && mount_active(&record, status::now_secs(), status::process_alive)
+        {
+            log_event("adopted", Some(&id), "接管已有挂载", None, Some(record.pid));
+            match wait_external_exit(&id, record.pid, &stop) {
+                ExternalExit::Stopped => break,
+                ExternalExit::Suppressed => {
+                    // The user unmounted a mount we adopted at startup. Honour
+                    // that intent exactly like the suspended-branch case:
+                    // suspend this watch and report idle instead of respawning.
+                    attempt = 0;
+                    suspended = true;
+                    idle.store(true, Ordering::Relaxed);
+                }
+                ExternalExit::Crashed => {
+                    if !backoff(&id, &mut attempt, &stop, "接管的挂载已退出") {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        match wait_for_network(&id, &profile, &stop) {
+            NetworkWait::Ready => {}
+            NetworkWait::Stopped => break,
+            NetworkWait::AuthFailed(error) => {
+                // Suspend this service indefinitely. Only a credential change
+                // (detected in the suspended branch) will try it again.
+                log_event(
+                    "auth_suspended",
+                    Some(&id),
+                    &format!("认证失败，挂起直到凭据变更：{error}"),
+                    None,
+                    None,
+                );
+                auth_blocked = Some(credential_fingerprint(&profile));
+                suspended = true;
+                attempt = 0;
+                idle.store(true, Ordering::Relaxed);
+                continue;
+            }
+            NetworkWait::Timeout => {
+                if !backoff(&id, &mut attempt, &stop, "网络不可达") {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let conflict = {
+            let guard = profiles.lock().unwrap();
+            drive_conflict(&id, &profile, &guard)
+        };
+        if let Some(reason) = conflict {
+            log_event("conflict", Some(&id), &reason, None, None);
+            if !backoff(&id, &mut attempt, &stop, &reason) {
+                break;
+            }
+            continue;
+        }
+
+        let mut child = match spawn_mount_child(&id, &profile.drive) {
+            Ok(child) => child,
+            Err(error) => {
+                log_event("spawn_failed", Some(&id), &error, None, None);
+                if !backoff(&id, &mut attempt, &stop, "启动挂载进程失败") {
+                    break;
+                }
+                continue;
+            }
+        };
+        let pid = child.id();
+        log_event(
+            "spawned",
+            Some(&id),
+            &format!("已启动挂载进程 → {}", profile.drive),
+            None,
+            Some(pid),
+        );
+
+        let outcome = wait_for_result(&id, &mut child, &stop);
+        // The boot probe can succeed while the mount's own PROPFIND is
+        // rejected (e.g. credentials changed in between). Never retry an
+        // auth failure: bad logins in a loop get the IP blocked.
+        if outcome.is_auth_failure() {
+            let _ = wait_child_exit(&mut child, &stop);
+            log_event(
+                "auth_suspended",
+                Some(&id),
+                "挂载时认证失败，挂起直到凭据变更",
+                None,
+                Some(pid),
+            );
+            auth_blocked = Some(credential_fingerprint(&profile));
+            suspended = true;
+            attempt = 0;
+            idle.store(true, Ordering::Relaxed);
+            continue;
+        }
+        let startup_failure = matches!(&outcome, ChildOutcome::Exited(_));
+        let exit_code = match outcome {
+            ChildOutcome::Confirmed(None) => {
+                log_event("mounted", Some(&id), "挂载已确认", None, Some(pid));
+                // A healthy mount clears the failure streak; otherwise a
+                // service that crashes once an hour would keep climbing to
+                // the 60s cap forever.
+                attempt = 0;
+                wait_child_exit(&mut child, &stop)
+            }
+            ChildOutcome::Confirmed(Some(_)) => wait_child_exit(&mut child, &stop),
+            ChildOutcome::Exited(code) => {
+                log_event(
+                    "child_exit_early",
+                    Some(&id),
+                    "挂载进程在确认前退出",
+                    None,
+                    Some(pid),
+                );
+                code
+            }
+            ChildOutcome::TimedOut => {
+                log_event(
+                    "confirm_timeout",
+                    Some(&id),
+                    &format!("30 秒内未确认挂载结果（PID {pid}）"),
+                    None,
+                    Some(pid),
+                );
+                wait_child_exit(&mut child, &stop)
+            }
+            ChildOutcome::Stopped => None,
+        };
+        let Some(code) = exit_code else {
+            break;
+        };
+
+        log_event(
+            "child_exit",
+            Some(&id),
+            &format!("挂载进程退出，退出码 {code:?}"),
+            None,
+            Some(pid),
+        );
+        if status::take_suppression(&id, pid) {
+            log_event(
+                "suppressed",
+                Some(&id),
+                "用户主动卸载，暂停拉起",
+                None,
+                Some(pid),
+            );
+            suspended = true;
+            idle.store(true, Ordering::Relaxed);
+            attempt = 0;
+            continue;
+        }
+        let retry = if startup_failure {
+            startup_backoff(&id, &mut attempt, &stop, "挂载进程启动失败")
+        } else {
+            backoff(&id, &mut attempt, &stop, "挂载进程异常退出")
+        };
+        if !retry {
+            break;
+        }
+    }
+    log_event("watch_end", Some(&id), "守护线程退出", None, None);
+}
+
+struct Watcher {
+    stop: Arc<AtomicBool>,
+    /// True while this watch is suspended after an intentional unmount.
+    idle: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 
 /// Prevent two supervisors (scheduled task + manual launch) from racing to
@@ -279,71 +700,179 @@ mod instance {
     }
 }
 
-/// Entry point. Always returns 0: failures are reported through the log and
-/// the mount status files, and a nonzero exit code would only make the
-/// scheduled task look broken.
-pub fn run() -> i32 {
-    let started = Instant::now();
+/// Ensure a resident supervisor exists. Safe to call from the GUI: when a
+/// supervisor already holds the named mutex we do nothing; otherwise a
+/// headless `--autostart` process is spawned to own every `auto_mount` service.
+///
+/// This closes the gap where the GUI spawned mount children directly and
+/// nothing watched them after a forced kill. The temporary guard is dropped
+/// before spawning so the child can acquire the mutex itself.
+pub fn ensure_running() -> Result<bool, String> {
+    if instance::Guard::acquire().is_none() {
+        return Ok(false);
+    }
+    // The last supervisor exited because the user stopped every mount. Do
+    // not resurrect it on a periodic check — that would remount against the
+    // user's intent and keep the exe locked again.
+    if status::is_idle() {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位程序文件：{error}"))?;
+    let mut command = Command::new(exe);
+    command.arg("--autostart");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("启动自动挂载守护失败：{error}"))?;
+    Ok(true)
+}
+
+/// Entry point. Runs until the session ends; there is deliberately no return
+/// value to report, so failures stay in the log and status files instead of
+/// making the scheduled task look like it keeps failing to launch.
+pub fn run() {
     let Some(_guard) = instance::Guard::acquire() else {
         log_event("skip", None, "已有 autostart 实例在运行", None, None);
-        return 0;
+        return;
     };
-    log_event("start", None, "自动挂载编排启动", None, None);
+    log_event("start", None, "自动挂载守护启动", None, None);
 
-    let config = Arc::new(config::load());
-    let targets: Vec<(String, ConnectionProfile)> = config
-        .profiles
-        .iter()
-        .filter(|profile| profile.auto_mount)
-        .map(|profile| (profile.id.clone(), profile.clone()))
-        .collect();
+    let profiles: SharedProfiles = Arc::new(Mutex::new(Vec::new()));
+    let mut watchers: HashMap<String, Watcher> = HashMap::new();
+    let mut idle_since: Option<Instant> = None;
 
-    if targets.is_empty() {
-        log_event("skip", None, "没有启用自动挂载的服务", None, None);
-        return 0;
-    }
-    log_event(
-        "targets",
-        None,
-        &format!("待处理 {} 个服务", targets.len()),
-        None,
-        None,
-    );
+    // A live supervisor is itself proof of mounting intent. Clear a leftover
+    // marker so a manual `--autostart` launch never stays suppressed.
+    status::clear_idle();
+    // Hold the event open for the whole supervisor lifetime so a GUI switch
+    // toggle cannot be lost between two opens. The timer below is only a
+    // fallback for a missed or failed notification.
+    let change_event = signal::ChangeEvent::open();
 
-    // One thread per service: a slow NAS must not hold up the others.
-    let handles: Vec<_> = targets
-        .into_iter()
-        .map(|(id, profile)| {
-            let config = Arc::clone(&config);
-            thread::spawn(move || mount_one(&id, &profile, &config))
-        })
-        .collect();
+    loop {
+        let config = config::load();
+        let targets: HashSet<String> = config
+            .profiles
+            .iter()
+            .filter(|profile| profile.auto_mount)
+            .map(|profile| profile.id.clone())
+            .collect();
+        {
+            let mut guard = profiles.lock().unwrap();
+            *guard = config
+                .profiles
+                .into_iter()
+                .filter(|profile| profile.auto_mount)
+                .collect();
+        }
 
-    let mut ok = 0;
-    let mut failed = 0;
-    for handle in handles {
-        match handle.join() {
-            Ok(true) => ok += 1,
-            Ok(false) | Err(_) => failed += 1,
+        // Retire watches whose service was deleted or switched off.
+        for (id, watcher) in &watchers {
+            if !targets.contains(id) {
+                watcher.stop.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Reap finished threads before deciding what to start this pass.
+        let finished: Vec<String> = watchers
+            .iter()
+            .filter(|(_, watcher)| {
+                watcher
+                    .handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_finished())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in finished {
+            if let Some(watcher) = watchers.remove(&id)
+                && let Some(handle) = watcher.handle
+            {
+                let _ = handle.join();
+            }
+        }
+
+        for id in targets {
+            if watchers.contains_key(&id) {
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let idle = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread_idle = Arc::clone(&idle);
+            let thread_profiles = Arc::clone(&profiles);
+            let thread_id = id.clone();
+            let handle = thread::spawn(move || {
+                watch_one(thread_id, thread_stop, thread_idle, thread_profiles)
+            });
+            watchers.insert(
+                id.clone(),
+                Watcher {
+                    stop,
+                    idle,
+                    handle: Some(handle),
+                },
+            );
+            log_event("watch_started", Some(&id), "已启动服务守护", None, None);
+        }
+
+        // Nothing left to watch means every mount was intentionally stopped.
+        // Wait a grace period so a quick remount is adopted instead of
+        // tearing down the supervisor, then exit and leave a marker so the
+        // GUI does not respawn us. This releases the exe for upgrades.
+        let all_idle = watchers.values().all(|w| w.idle.load(Ordering::Relaxed));
+        if all_idle {
+            idle_since.get_or_insert_with(Instant::now);
+        } else {
+            idle_since = None;
+        }
+        if idle_since.is_some_and(|since| since.elapsed() >= IDLE_EXIT_DELAY) {
+            log_event(
+                "idle_exit",
+                None,
+                "所有服务已主动卸载，守护进程退出",
+                None,
+                None,
+            );
+            for watcher in watchers.values() {
+                watcher.stop.store(true, Ordering::Relaxed);
+            }
+            for (_, watcher) in watchers.drain() {
+                if let Some(handle) = watcher.handle {
+                    let _ = handle.join();
+                }
+            }
+            let _ = status::write_idle();
+            return;
+        }
+
+        if let Some(event) = &change_event {
+            event.wait(CONFIG_POLL);
+        } else {
+            thread::sleep(CONFIG_POLL);
         }
     }
-    log_event(
-        "finish",
-        None,
-        &format!(
-            "完成：成功 {ok}，失败 {failed}，耗时 {} 秒",
-            started.elapsed().as_secs()
-        ),
-        None,
-        None,
-    );
-    0
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MountState, confirmation, mount_active, retry_delay, status};
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+
+    use crate::webdav::ConnectionProfile;
+
+    use super::{
+        ChildOutcome, MountState, NetworkWait, backoff, confirmation, credential_fingerprint,
+        mount_active, mount_error_is_auth, retry_delay, sleep_or_stop, status, wait_for_network,
+    };
 
     fn record(state: MountState, heartbeat: u64, pid: u32) -> status::MountStatus {
         status::MountStatus {
@@ -355,6 +884,22 @@ mod tests {
             heartbeat,
             started_at: 900,
         }
+    }
+
+    #[test]
+    fn drive_conflict_rejects_duplicate_configured_letter() {
+        let a = ConnectionProfile {
+            id: "svc_a".into(),
+            drive: "X:".into(),
+            ..Default::default()
+        };
+        let b = ConnectionProfile {
+            id: "svc_b".into(),
+            drive: "x:".into(),
+            ..Default::default()
+        };
+        let conflict = super::drive_conflict("svc_a", &a, &[a.clone(), b]);
+        assert_eq!(conflict.as_deref(), Some("盘符 X: 已被其他服务配置"));
     }
 
     #[test]
@@ -433,5 +978,73 @@ mod tests {
         assert_eq!(confirmation(&failed, 42, 100, dead), Some(false));
         assert_eq!(confirmation(&failed, 41, 100, dead), None);
         assert_eq!(confirmation(&failed, 42, 80, dead), None);
+    }
+
+    #[test]
+    fn stop_flag_interrupts_sleep_and_network_wait() {
+        let stop = AtomicBool::new(true);
+        assert!(!sleep_or_stop(Duration::from_secs(60), &stop));
+        // No network request is issued once the watch has been stopped.
+        assert!(matches!(
+            wait_for_network("svc_test", &ConnectionProfile::default(), &stop),
+            NetworkWait::Stopped
+        ));
+    }
+
+    #[test]
+    fn mount_error_is_auth_recognises_401_and_403_only() {
+        assert!(mount_error_is_auth(
+            "连接服务器失败：PROPFIND 失败：HTTP 401 Unauthorized"
+        ));
+        assert!(mount_error_is_auth("PROPFIND 失败：HTTP 403 Forbidden"));
+        assert!(!mount_error_is_auth(
+            "连接服务器失败：网络连接失败：connection refused"
+        ));
+        assert!(!mount_error_is_auth("WinFsp 初始化失败：xyz"));
+    }
+
+    #[test]
+    fn child_confirmed_auth_failure_is_detected() {
+        let auth = ChildOutcome::Confirmed(Some(
+            "连接服务器失败：PROPFIND 失败：HTTP 401 Unauthorized".into(),
+        ));
+        assert!(auth.is_auth_failure());
+        let network = ChildOutcome::Confirmed(Some("网络连接失败".into()));
+        assert!(!network.is_auth_failure());
+        assert!(!ChildOutcome::Confirmed(None).is_auth_failure());
+    }
+
+    #[test]
+    fn credential_fingerprint_changes_only_on_auth_relevant_fields() {
+        let base = ConnectionProfile {
+            url: "https://dav.example/".into(),
+            username: "alice".into(),
+            password: "secret".into(),
+            auth: crate::webdav::AuthKind::Basic,
+            ..Default::default()
+        };
+        let original = credential_fingerprint(&base);
+        let mut same = base.clone();
+        same.drive = "Y:".into(); // unrelated field
+        same.auto_mount = false;
+        assert_eq!(credential_fingerprint(&same), original);
+
+        let mut changed = base.clone();
+        changed.password = "new-secret".into();
+        assert_ne!(credential_fingerprint(&changed), original);
+
+        let mut changed_user = base.clone();
+        changed_user.username = "bob".into();
+        assert_ne!(credential_fingerprint(&changed_user), original);
+    }
+
+    #[test]
+    fn backoff_advances_attempt_even_when_stopped() {
+        let stop = AtomicBool::new(true);
+        let mut attempt = 0;
+        assert!(!backoff("svc_test", &mut attempt, &stop, "测试"));
+        assert_eq!(attempt, 1);
+        assert!(!backoff("svc_test", &mut attempt, &stop, "测试"));
+        assert_eq!(attempt, 2);
     }
 }

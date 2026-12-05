@@ -5,7 +5,7 @@
 .DESCRIPTION
 无需让服务器真的断网：脚本给挂载进程设置 WEBDAV_WRITEBACK_FAIL_SECONDS，
 在指定秒数内强制 PUT 失败。随后在盘符上写入一个临时文件并关闭句柄，
-检查 spool / pending.json / writeback.log，等待后台重试成功，最后读取日志。
+检查 spool / pending.json 与 exe 同目录 logs\YYYYMMDD.log，等待后台重试成功，最后读取日志。
 
 脚本会自动关闭测试期间弹出的“WebDAV 写回失败”提示框，结束后停止挂载进程、
 删除测试文件并恢复环境变量。需要先用 GUI 保存过一个可用的连接。
@@ -32,9 +32,8 @@ if (-not $ExePath -or -not (Test-Path $ExePath)) {
     $buildHint = if ($DebugBuild) { '-DebugBuild' } else { '' }
     throw "找不到可执行文件。请先运行 scripts\build-winfsp.ps1 $buildHint。"
 }
-if (-not (Test-Path (Join-Path (Split-Path $ExePath -Parent) 'winfsp-x64.dll'))) {
-    throw "exe 同目录缺少 winfsp-x64.dll，请先运行构建脚本。"
-}
+# winfsp-x64.dll is embedded in the exe and released next to it on first
+# mount, so a missing DLL here is not an error.
 
 $driveRoot = $Drive + '\'
 if (Test-Path $driveRoot) {
@@ -94,8 +93,11 @@ function Get-PendingForTest([string]$pendingFile, [string]$needle) {
 
 $spoolDir = Join-Path $env:TEMP 'webdav-client-spool'
 $pendingFile = Join-Path $spoolDir 'pending.json'
-$logFile = Join-Path $spoolDir 'writeback.log'
-$appLog = Join-Path $spoolDir 'app.log'
+# All diagnostics now live in <exe dir>\logs\YYYYMMDD.log (local date).
+$logDir = Join-Path (Split-Path $ExePath -Parent) 'logs'
+$today = Get-Date -Format yyyyMMdd
+$logFile = Join-Path $logDir "$today.log"
+$appLog = $logFile
 $testName = "writeback-test-$(Get-Date -Format yyyyMMdd-HHmmss).txt"
 $remotePath = $driveRoot + $testName
 $content = "writeback retry probe $testName"
@@ -111,10 +113,10 @@ try {
     Write-Host "等待 $Drive 挂载..." -ForegroundColor Cyan
     $deadline = (Get-Date).AddSeconds(20)
     while (-not (Test-Path $driveRoot) -and (Get-Date) -lt $deadline) {
-        if ($proc.HasExited) { throw "挂载进程提前退出，退出码 $($proc.ExitCode)。app.log: $appLog" }
+        if ($proc.HasExited) { throw "挂载进程提前退出，退出码 $($proc.ExitCode)。日志: $appLog" }
         Start-Sleep -Milliseconds 500
     }
-    if (-not (Test-Path $driveRoot)) { throw "20 秒内未挂载 ${Drive}。app.log: $appLog" }
+    if (-not (Test-Path $driveRoot)) { throw "20 秒内未挂载 ${Drive}。日志: $appLog" }
     Write-Host "已挂载，故障注入窗口 ${FailSeconds}s" -ForegroundColor Green
 
     # 写入并关闭句柄；flush 可能返回 NTSTATUS，所以捕获异常后继续验证队列。
@@ -161,7 +163,7 @@ try {
         }
     }
 
-    Write-Host "`n=== writeback.log（本次测试相关）===" -ForegroundColor Cyan
+    Write-Host "`n=== $today.log（本次测试相关）===" -ForegroundColor Cyan
     if (Test-Path $logFile) {
         Get-Content $logFile -Encoding UTF8 | Where-Object { $_ -like "*$testName*" } | Select-Object -Last 30
     } else {

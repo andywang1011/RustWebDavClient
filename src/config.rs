@@ -1,12 +1,20 @@
-//! Connection settings persisted as JSON in the per-user data directory.
+//! Connection settings persisted as JSON next to the executable.
+//!
+//! Passwords and bearer tokens are DPAPI-encrypted at the file boundary;
+//! in-memory `Config` stays plaintext so the rest of the app is unchanged.
 
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
+use crate::crypto;
 use crate::webdav::ConnectionProfile;
+
+const FILE_NAME: &str = "connections.json";
+const CREDENTIAL_FIELDS: [&str; 2] = ["password", "token"];
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -71,6 +79,16 @@ impl Config {
         self.last_profile
     }
 
+    /// Update one service's `auto_mount` flag. Returns false when the id is
+    /// unknown, so callers can avoid persisting a no-op.
+    pub fn set_auto_mount(&mut self, id: &str, enabled: bool) -> bool {
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
+            return false;
+        };
+        profile.auto_mount = enabled;
+        true
+    }
+
     /// Delete a service by id and keep the selection in range.
     pub fn remove_by_id(&mut self, id: &str) -> Option<ConnectionProfile> {
         let index = self.find_index_by_id(id)?;
@@ -88,8 +106,13 @@ impl Config {
     /// Safe to call on every load — a healthy config is left unchanged.
     /// Returns `true` when anything was changed so the caller can persist it.
     pub fn migrate(&mut self) -> bool {
+        self.migrate_with_system(&system_drives())
+    }
+
+    /// Migration core with an injectable set of occupied letters, so tests
+    /// can simulate a service whose drive is still mounted on restart.
+    fn migrate_with_system(&mut self, system: &HashSet<char>) -> bool {
         let before = serde_json::to_string(&*self).ok();
-        let system_drives = system_drives();
         let mut used_ids: HashSet<String> = HashSet::new();
         let mut used_drives: HashSet<char> = HashSet::new();
 
@@ -103,9 +126,12 @@ impl Config {
             }
             used_ids.insert(profile.id.clone());
 
-            let letter = valid_letter(&profile.drive)
-                .filter(|ch| !system_drives.contains(ch) && !used_drives.contains(ch));
-            let letter = letter.or_else(|| assign_drive(&system_drives, &used_drives));
+            // A configured drive letter is authoritative: when a service is
+            // still mounted, its own letter legitimately shows up in
+            // `system`. Reassigning it here silently changed the user's
+            // choice on every restart. Only repair missing/invalid/duplicate
+            // letters; never overwrite a valid, unique configured letter.
+            let letter = normalize_drive(&profile.drive, system, &used_drives);
             profile.drive = letter.map(|ch| format!("{ch}:")).unwrap_or_default();
             if let Some(ch) = letter {
                 used_drives.insert(ch);
@@ -136,6 +162,19 @@ pub(crate) fn valid_letter(raw: &str) -> Option<char> {
     }
 }
 
+/// Resolve a stored drive letter during migration.
+///
+/// A valid letter that is unique among configured profiles is kept as-is,
+/// even if it is currently mapped. That is the normal case for a service
+/// whose mount process outlived the GUI. `system` is consulted only when a
+/// replacement has to be picked.
+fn normalize_drive(raw: &str, system: &HashSet<char>, used: &HashSet<char>) -> Option<char> {
+    match valid_letter(raw) {
+        Some(ch) if !used.contains(&ch) => Some(ch),
+        _ => assign_drive(system, used),
+    }
+}
+
 /// Pick the highest free drive from `Z:` down to `C:`.
 fn assign_drive(system: &HashSet<char>, used: &HashSet<char>) -> Option<char> {
     ('C'..='Z')
@@ -152,27 +191,86 @@ pub(crate) fn system_drives() -> HashSet<char> {
         .collect()
 }
 
+/// Active configuration lives beside the executable so a portable install
+/// carries its settings with it.
 fn config_path() -> PathBuf {
-    #[cfg(windows)]
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("webdav-client.exe"));
+    exe.parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(FILE_NAME)
+}
+
+/// Where versions before the exe-relative layout stored their settings.
+fn legacy_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    #[cfg(not(windows))]
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("WebDAVClient").join(FILE_NAME)
+}
 
-    base.join("WebDAVClient").join("connections.json")
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+/// Serialize with credentials encrypted. Only the file boundary sees
+/// ciphertext; the rest of the application works with plaintext strings.
+fn encode_config(config: &Config) -> io::Result<String> {
+    let mut value = serde_json::to_value(config).map_err(invalid_data)?;
+    if let Some(profiles) = value.get_mut("profiles").and_then(Value::as_array_mut) {
+        for profile in profiles {
+            for field in CREDENTIAL_FIELDS {
+                let plain = profile
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let stored = crypto::protect(&plain).map_err(invalid_data)?;
+                profile[field] = Value::String(stored);
+            }
+        }
+    }
+    serde_json::to_string_pretty(&value).map_err(invalid_data)
+}
+
+/// Deserialize with credentials decrypted. Legacy plaintext values pass
+/// through unchanged, and undecryptable ciphertext is left as-is so it is
+/// never silently discarded.
+fn decode_config(text: &str) -> io::Result<Config> {
+    let mut value: Value = serde_json::from_str(text).map_err(invalid_data)?;
+    if let Some(profiles) = value.get_mut("profiles").and_then(Value::as_array_mut) {
+        for profile in profiles {
+            for field in CREDENTIAL_FIELDS {
+                let stored = profile
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let plain = crypto::unprotect(&stored).unwrap_or(stored);
+                profile[field] = Value::String(plain);
+            }
+        }
+    }
+    serde_json::from_value(value).map_err(invalid_data)
 }
 
 pub fn load() -> Config {
-    let Ok(text) = std::fs::read_to_string(config_path()) else {
-        return Config::default();
+    let path = config_path();
+    let (text, from_legacy) = match std::fs::read_to_string(&path) {
+        Ok(text) => (text, false),
+        Err(_) => match std::fs::read_to_string(legacy_path()) {
+            Ok(text) => (text, true),
+            Err(_) => return Config::default(),
+        },
     };
-    let mut config: Config = serde_json::from_str(&text).unwrap_or_default();
+    // PowerShell writes UTF-8 with a BOM; serde_json rejects the leading
+    // U+FEFF, so strip it before parsing rather than silently losing settings.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut config = decode_config(text).unwrap_or_default();
     // Persist repairs immediately: a generated id must stay stable across
     // restarts, otherwise `--profile <id>` would break after every launch.
-    if config.migrate() {
+    // Migrated configs are written to the new exe-relative path; the old
+    // plaintext file is deliberately left in place as a recoverable backup.
+    if config.migrate() || from_legacy {
         let _ = save(&config);
     }
     config
@@ -183,8 +281,7 @@ pub fn save(config: &Config) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let text = serde_json::to_string_pretty(config)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let text = encode_config(config)?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, &text)?;
     std::fs::rename(&tmp, path)
@@ -194,7 +291,9 @@ pub fn save(config: &Config) -> io::Result<()> {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Config, assign_drive, valid_letter};
+    use super::{
+        Config, FILE_NAME, assign_drive, config_path, decode_config, encode_config, valid_letter,
+    };
     use crate::webdav::{AuthKind, ConnectionProfile};
 
     fn profile(name: &str) -> ConnectionProfile {
@@ -271,6 +370,49 @@ mod tests {
         assert_eq!(config.profiles[0].id, "svc_fixed");
         assert_eq!(config.profiles[0].drive, "Q:");
         assert!(config.profiles[0].auto_mount);
+    }
+
+    #[test]
+    fn migration_keeps_drive_that_is_still_mounted() {
+        // Regression: the mount process survives GUI shutdown, so the
+        // configured letter is present in `system_drives()` on next launch.
+        // It belongs to this service and must not be reassigned.
+        let mut first = profile("A");
+        first.id = "svc_w".into();
+        first.drive = "W:".into();
+        let mut config = Config {
+            profiles: vec![first],
+            last_profile: 0,
+            ..Default::default()
+        };
+        let system: HashSet<char> = ['W'].into_iter().collect();
+
+        assert!(
+            !config.migrate_with_system(&system),
+            "a healthy config must not be rewritten"
+        );
+        assert_eq!(config.profiles[0].drive, "W:");
+    }
+
+    #[test]
+    fn migration_reassigns_only_duplicate_letters() {
+        let mut a = profile("A");
+        a.id = "svc_a".into();
+        a.drive = "W:".into();
+        let mut b = profile("B");
+        b.id = "svc_b".into();
+        b.drive = " W ".into();
+        let mut config = Config {
+            profiles: vec![a, b],
+            last_profile: 0,
+            ..Default::default()
+        };
+        let system: HashSet<char> = ['W'].into_iter().collect();
+
+        config.migrate_with_system(&system);
+        assert_eq!(config.profiles[0].drive, "W:");
+        assert_ne!(config.profiles[1].drive, "W:");
+        assert!(!config.profiles[1].drive.is_empty());
     }
 
     #[test]
@@ -358,12 +500,71 @@ mod tests {
     }
 
     #[test]
+    fn set_auto_mount_updates_only_the_target_service() {
+        let mut config = Config {
+            profiles: vec![profile("A"), profile("B")],
+            last_profile: 0,
+            ..Default::default()
+        };
+        config.migrate();
+        let id = config.profiles[1].id.clone();
+
+        assert!(config.set_auto_mount(&id, true));
+        assert!(config.profiles[1].auto_mount);
+        assert!(!config.profiles[0].auto_mount);
+
+        assert!(config.set_auto_mount(&id, false));
+        assert!(!config.profiles[1].auto_mount);
+        assert!(!config.set_auto_mount("missing", true));
+    }
+
+    #[test]
     fn assign_drive_skips_taken_letters() {
         let system = HashSet::new();
         let mut used = HashSet::new();
         used.insert('Z');
         used.insert('Y');
         assert_eq!(assign_drive(&system, &used), Some('X'));
+    }
+
+    #[test]
+    fn credentials_are_encrypted_in_storage() {
+        let profile = profile("A");
+        let config = Config {
+            profiles: vec![profile],
+            last_profile: 0,
+            ..Default::default()
+        };
+        let text = encode_config(&config).expect("encode");
+        assert!(!text.contains("secret"), "plaintext password leaked");
+        assert!(text.contains("\"password\": \"enc:"), "storage: {text}");
+
+        let restored = decode_config(&text).expect("decode");
+        assert_eq!(restored.profiles[0].password, "secret");
+    }
+
+    #[test]
+    fn legacy_plaintext_config_is_readable() {
+        let legacy = r#"{"profiles":[{"name":"A","url":"https://dav.example.com/","username":"u","password":"old-secret","token":"old-token","auth":"Basic","accept_invalid_certs":false}],"last_profile":0}"#;
+        let config = decode_config(legacy).expect("decode legacy");
+        assert_eq!(config.profiles[0].password, "old-secret");
+        assert_eq!(config.profiles[0].token, "old-token");
+    }
+
+    #[test]
+    fn utf8_bom_is_tolerated() {
+        let with_bom = format!("\u{feff}{}", r#"{"profiles":[],"last_profile":0}"#);
+        let stripped = with_bom.strip_prefix('\u{feff}').unwrap_or(&with_bom);
+        let config = decode_config(stripped).expect("BOM config");
+        assert!(config.profiles.is_empty());
+    }
+
+    #[test]
+    fn config_sits_next_to_executable() {
+        let path = config_path();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(FILE_NAME));
+        let exe = std::env::current_exe().expect("exe path");
+        assert_eq!(path.parent(), exe.parent());
     }
 
     #[test]

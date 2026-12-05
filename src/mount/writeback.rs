@@ -3,20 +3,16 @@
 //! A failed PUT must never silently discard the local spool: the file is kept
 //! in `%TEMP%\webdav-client-spool`, recorded in `pending.json`, and retried
 //! with exponential backoff by a background thread. Every state change is
-//! appended to `writeback.log` as JSON lines.
+//! appended to the shared date-rotated log as JSON lines.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
-use std::fs::OpenOptions;
-use std::io::Write as IoWrite;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW};
 
+use crate::diag;
 use crate::webdav::{DavClient, DavError, DavItem, parent};
 
 pub type ItemCache = Arc<RwLock<HashMap<String, Vec<DavItem>>>>;
@@ -56,7 +52,6 @@ pub struct WritebackManager {
     client: Arc<DavClient>,
     spool_dir: PathBuf,
     pending_path: PathBuf,
-    log_path: PathBuf,
     cache: ItemCache,
     pending: Mutex<Vec<PendingWrite>>,
     submitting: Mutex<HashSet<String>>,
@@ -84,7 +79,6 @@ impl WritebackManager {
         let fail_until = fail_seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
         Ok(Self {
             pending_path: spool_dir.join("pending.json"),
-            log_path: spool_dir.join("writeback.log"),
             client,
             spool_dir,
             cache,
@@ -159,22 +153,11 @@ impl WritebackManager {
         }
         let text = format!(
             "写回服务器失败，文件已保留在本地缓存并将自动重试。\n\n路径：{path}\n错误：{error}\n\n详情：{}",
-            self.log_path.display()
+            crate::logging::current_log_path().display()
         );
-        let text_wide: Vec<u16> = OsStr::new(&text).encode_wide().chain(Some(0)).collect();
-        let caption_wide: Vec<u16> = OsStr::new("WebDAV 写回失败")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        // Never block a WinFsp callback thread on a modal dialog.
-        std::thread::spawn(move || unsafe {
-            let _ = MessageBoxW(
-                None,
-                windows::core::PCWSTR(text_wide.as_ptr()),
-                windows::core::PCWSTR(caption_wide.as_ptr()),
-                MB_OK | MB_ICONWARNING,
-            );
-        });
+        // Never block a WinFsp callback thread on a modal dialog. The helper
+        // spawns a detached --notify process, so this thread returns at once.
+        diag::show_warning("WebDAV 写回失败", &text);
     }
 
     /// Clear stale directory listings after a successful background PUT.
@@ -338,15 +321,8 @@ impl WritebackManager {
             attempts,
             error,
         };
-        let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-        else {
-            return;
-        };
         if let Ok(line) = serde_json::to_string(&entry) {
-            let _ = writeln!(file, "{line}");
+            crate::logging::append(crate::logging::TAG_WRITEBACK, &line);
         }
     }
 }

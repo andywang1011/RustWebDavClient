@@ -9,13 +9,19 @@ pub mod status;
 /// spawning the ordinary mount subprocesses.
 pub mod autostart;
 
+/// Immediate GUI → supervisor notification for `auto_mount` changes.
+pub mod signal;
+
+#[cfg(feature = "winfsp")]
+pub(crate) mod dll;
+
 #[cfg(feature = "winfsp")]
 pub(crate) mod writeback;
 
 #[cfg(feature = "winfsp")]
 pub mod winfsp;
 
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -26,26 +32,58 @@ use self::status::{Heartbeat, MountState, MountStatus, remove_status};
 
 /// Start a detached, console-free mount subprocess for one service.
 /// The child writes its own status file and heartbeat; the GUI only reads it.
+///
+/// The `Child` handle is dropped on purpose: on Windows dropping a `Child`
+/// does not terminate the process, so the mount keeps running independently of
+/// the GUI. Supervisors that need crash detection use [`spawn_mount_child`].
 pub fn spawn_mount(profile_id: &str, drive: &str) -> Result<u32, String> {
+    Ok(spawn_mount_child(profile_id, drive)?.id())
+}
+
+/// Same as [`spawn_mount`], but returns the live `Child` so a supervisor can
+/// `wait()` on it and distinguish a crash from an intentional unmount.
+/// Dropping this handle later has the same detached behaviour as
+/// [`spawn_mount`].
+pub fn spawn_mount_child(profile_id: &str, drive: &str) -> Result<Child, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件：{e}"))?;
     let mut command = Command::new(exe);
     command.args(["--mount", drive, "--profile", profile_id]);
+    // The supervisor is a GUI process with no console. Detach the standard
+    // handles so the child's C runtime never inherits an unusable console
+    // handle during startup.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
-        // CREATE_NO_WINDOW: the GUI binary has no console, but be explicit so
-        // a subclass or a future CLI build cannot pop one up here.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = command
+    command
         .spawn()
-        .map_err(|e| format!("启动挂载进程失败：{e}"))?;
-    Ok(child.id())
+        .map_err(|e| format!("启动挂载进程失败：{e}"))
 }
 
 /// Terminate a mount process and remove its status file immediately, so the
 /// UI does not wait for the heartbeat window to notice the unmount.
+///
+/// An intentional stop is also marked before termination: a supervisor that
+/// was waiting on this child consumes the marker and does not mistake the
+/// exit for a crash. Writing the marker is best-effort — a diagnostics
+/// failure must never block the user from unmounting.
 pub fn unmount(profile_id: &str, pid: u32) -> Result<(), String> {
+    if let Err(error) = status::write_suppression(profile_id, pid) {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "suppress_write_failed",
+                "id": profile_id,
+                "pid": pid,
+                "message": error.to_string(),
+            })
+            .to_string(),
+        );
+    }
     terminate_process(pid)?;
     remove_status(profile_id).map_err(|e| format!("清理挂载状态失败：{e}"))
 }
@@ -126,4 +164,23 @@ fn mount_backend(
 #[allow(dead_code)]
 pub fn mount(profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
     mount_backend(profile, drive, || {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{status, unmount};
+
+    #[test]
+    fn unmount_marks_suppression_before_terminating() {
+        // PID 0 is never a live process, so termination is certain to fail
+        // while the marker must already have been written.
+        let id = "svc_unmount_marker";
+        let _ = status::take_suppression(id, 0);
+        assert!(unmount(id, 0).is_err());
+        let path = status::suppress_dir().join(format!("{id}.json"));
+        let text = std::fs::read_to_string(&path).expect("marker written before terminate");
+        let marker: status::Suppression = serde_json::from_str(&text).expect("parse marker");
+        assert_eq!(marker.pid, 0);
+        let _ = std::fs::remove_file(path);
+    }
 }

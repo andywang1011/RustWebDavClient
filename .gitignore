@@ -24,6 +24,7 @@ id_rsa*
 *.exe
 *.msi
 *.dll
+!assets/winfsp-x64.dll
 *.lib
 *.a
 *.o

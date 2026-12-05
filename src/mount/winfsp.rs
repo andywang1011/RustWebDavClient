@@ -32,6 +32,34 @@ const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_WRITE_BITS: u32 = 0x0000_0002 | 0x0000_0004 | 0x4000_0000;
 const CLEANUP_FLAG_DELETE: u32 = 0x0000_0001;
 
+/// Windows volume labels allow at most 32 UTF-16 units and forbid these
+/// characters. The service name is sanitized before being used as the label.
+const VOLUME_LABEL_MAX_UTF16: usize = 32;
+const VOLUME_LABEL_FORBIDDEN: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+const DEFAULT_VOLUME_LABEL: &str = "WebDAV";
+
+fn sanitize_volume_label(name: &str) -> String {
+    let filtered: String = name
+        .chars()
+        .filter(|c| !VOLUME_LABEL_FORBIDDEN.contains(c) && !c.is_control())
+        .collect();
+    let mut label = String::new();
+    let mut units = 0usize;
+    for ch in filtered.trim().chars() {
+        let width = ch.len_utf16();
+        if units + width > VOLUME_LABEL_MAX_UTF16 {
+            break;
+        }
+        label.push(ch);
+        units += width;
+    }
+    if label.is_empty() {
+        DEFAULT_VOLUME_LABEL.to_owned()
+    } else {
+        label
+    }
+}
+
 fn ntstatus(status: windows::Win32::Foundation::NTSTATUS) -> FspError {
     FspError::NTSTATUS(status.0)
 }
@@ -144,6 +172,7 @@ struct DavFs {
     cache: ItemCache,
     spool_dir: PathBuf,
     writebacks: Arc<WritebackManager>,
+    volume_label: String,
 }
 
 impl DavFs {
@@ -152,12 +181,14 @@ impl DavFs {
         spool_dir: PathBuf,
         cache: ItemCache,
         writebacks: Arc<WritebackManager>,
+        volume_label: String,
     ) -> Self {
         Self {
             client,
             cache,
             spool_dir,
             writebacks,
+            volume_label,
         }
     }
 
@@ -609,7 +640,7 @@ impl FileSystemContext for DavFs {
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> Result<()> {
         out_volume_info.total_size = 1 << 40;
         out_volume_info.free_size = 1 << 40;
-        out_volume_info.set_volume_label("WebDAV");
+        out_volume_info.set_volume_label(&self.volume_label);
         Ok(())
     }
 }
@@ -641,7 +672,12 @@ pub fn mount(
     drive: &str,
     on_mounted: impl FnOnce(),
 ) -> std::result::Result<(), String> {
-    let _init = ::winfsp::winfsp_init_or_die();
+    // Must happen before the first WinFsp call: the exe delay-loads this DLL,
+    // so the module is only resolved when winfsp_init() runs.
+    crate::mount::dll::ensure_dll()?;
+    // `winfsp_init_or_die` exits with a bare code and skips our status file;
+    // surface the concrete error so the supervisor can report and retry.
+    let _init = ::winfsp::winfsp_init().map_err(|error| format!("WinFsp 初始化失败：{error:?}"))?;
     let client = Arc::new(DavClient::connect(profile).map_err(|e| e.to_string())?);
     client
         .list("/", 1)
@@ -663,9 +699,12 @@ pub fn mount(
         .file_info_timeout(1000)
         .dir_info_timeout(1000);
 
-    let mut host: FileSystemHost<DavFs, CoarseGuard> =
-        FileSystemHost::new(params, DavFs::new(client, spool_dir, cache, writebacks))
-            .map_err(|e| format!("创建文件系统失败：{e:?}"))?;
+    let volume_label = sanitize_volume_label(&profile.name);
+    let mut host: FileSystemHost<DavFs, CoarseGuard> = FileSystemHost::new(
+        params,
+        DavFs::new(client, spool_dir, cache, writebacks, volume_label),
+    )
+    .map_err(|e| format!("创建文件系统失败：{e:?}"))?;
     host.mount(drive.to_owned())
         .map_err(|e| format!("挂载 {drive} 失败：{e:?}"))?;
     FileSystemHost::<DavFs, CoarseGuard>::start(&mut host)
@@ -675,5 +714,29 @@ pub fn mount(
     crate::diag::log_info(&format!("WebDAV 已挂载为 {drive}；关闭进程即卸载。"));
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_volume_label;
+
+    #[test]
+    fn volume_label_follows_windows_constraints() {
+        assert_eq!(sanitize_volume_label("DSM"), "DSM");
+        assert_eq!(sanitize_volume_label("  DSM  "), "DSM");
+        assert_eq!(sanitize_volume_label("D:S/M\\*?\"<>|"), "DSM");
+        assert_eq!(sanitize_volume_label("a\nb\tc"), "abc");
+        assert_eq!(sanitize_volume_label(""), "WebDAV");
+        assert_eq!(sanitize_volume_label("  :*?  "), "WebDAV");
+    }
+
+    #[test]
+    fn volume_label_truncates_by_utf16_units() {
+        assert_eq!(sanitize_volume_label(&"A".repeat(40)), "A".repeat(32));
+        // One emoji occupies two UTF-16 units; 16 of them fit exactly.
+        let label = sanitize_volume_label(&"😀".repeat(20));
+        assert_eq!(label.encode_utf16().count(), 32);
+        assert_eq!(label.chars().count(), 16);
     }
 }

@@ -13,7 +13,11 @@ faster development build.
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$CargoArgs = @(),
-    [switch]$DebugBuild
+    [switch]$DebugBuild,
+    # Run a strict clippy pass in the same MSVC environment. The full argument
+    # list is built here so callers never have to pass `--` through PowerShell's
+    # argument binder, which silently drops a bare `--` (and the flags after it).
+    [switch]$Lint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,25 +25,33 @@ $ErrorActionPreference = 'Stop'
 $vsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
 $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
 
-# The installation may live under a different account than the caller.
-$cargoCandidates = @(
-    (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'),
-    'C:\Users\ssptest\.cargo\bin\cargo.exe'
-) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+# Resolve cargo from the standard locations, an explicit CARGO_HOME, or PATH.
+# No account-specific paths are hardcoded.
+$cargoCandidates = @()
+if ($env:USERPROFILE) { $cargoCandidates += Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+if ($env:CARGO_HOME) { $cargoCandidates += Join-Path $env:CARGO_HOME 'bin\cargo.exe' }
+$cargoCandidates = $cargoCandidates | Where-Object { Test-Path $_ } | Select-Object -Unique
+if (-not $cargoCandidates) {
+    $onPath = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue
+    if ($onPath) { $cargoCandidates = @($onPath.Source) }
+}
 $cargoExe = $cargoCandidates | Select-Object -First 1
 if (-not $cargoExe) {
-    throw "cargo.exe not found. Expected in %USERPROFILE%\.cargo\bin or C:\Users\ssptest\.cargo\bin"
+    throw 'cargo.exe not found. Install Rust or add cargo to PATH.'
 }
-$cargoHome = Split-Path (Split-Path $cargoExe -Parent) -Parent
-$rustupHome = Join-Path (Split-Path $cargoHome -Parent) '.rustup'
-$env:CARGO_HOME = $cargoHome
-$env:RUSTUP_HOME = $rustupHome
+# Respect explicitly configured homes; derive them only when absent.
+if (-not $env:CARGO_HOME) {
+    $env:CARGO_HOME = Split-Path (Split-Path $cargoExe -Parent) -Parent
+}
+if (-not $env:RUSTUP_HOME) {
+    $env:RUSTUP_HOME = Join-Path (Split-Path $env:CARGO_HOME -Parent) '.rustup'
+}
 
-$libclangCandidates = @(
-    (Join-Path $env:LOCALAPPDATA 'WebDavClient\libclang\libclang.dll'),
-    'C:\Users\ssptest\AppData\Local\WebDavClient\libclang\libclang.dll'
-) | Where-Object { $_ -and (Test-Path $_) }
-$libclangDll = $libclangCandidates | Select-Object -First 1
+$libclangDll = $null
+if ($env:LOCALAPPDATA) {
+    $candidate = Join-Path $env:LOCALAPPDATA 'WebDavClient\libclang\libclang.dll'
+    if (Test-Path $candidate) { $libclangDll = $candidate }
+}
 
 $msvcRoot = Join-Path $vsRoot 'VC\Tools\MSVC'
 $sdkLibRoot = Join-Path $sdkRoot 'Lib'
@@ -82,7 +94,14 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 # whole verification loop uses the same MSVC environment.
 $command = 'build'
 $rest = @($CargoArgs)
-if ($CargoArgs.Count -gt 0 -and @('build', 'test', 'clippy') -contains $CargoArgs[0]) {
+if ($Lint) {
+    # Build the whole invocation internally: `--` separates cargo flags from
+    # rustc flags, and must reach cargo intact. Callers would lose it through
+    # PowerShell's ValueFromRemainingArguments binder (a bare `--` is consumed
+    # and `-D warnings` gets split), so generate it here instead.
+    $command = 'clippy'
+    $rest = @('--all-targets', '--', '-D', 'warnings')
+} elseif ($CargoArgs.Count -gt 0 -and @('build', 'test', 'clippy') -contains $CargoArgs[0]) {
     $command = $CargoArgs[0]
     if ($CargoArgs.Count -gt 1) {
         $rest = @($CargoArgs[1..($CargoArgs.Count - 1)])
@@ -96,7 +115,19 @@ if ($CargoArgs.Count -gt 0 -and @('build', 'test', 'clippy') -contains $CargoArg
 $explicitRelease = $rest -contains '--release'
 $profileDir = if ($explicitRelease -or -not $DebugBuild) { 'release' } else { 'debug' }
 if ($profileDir -eq 'release' -and -not $explicitRelease) {
-    $rest += '--release'
+    # Cargo flags must stay before the `--` that separates rustc flags
+    # (e.g. `clippy --all-targets -- -D warnings`).
+    $withRelease = [System.Collections.Generic.List[string]]::new()
+    $inserted = $false
+    foreach ($arg in $rest) {
+        if (-not $inserted -and $arg -eq '--') {
+            $withRelease.Add('--release')
+            $inserted = $true
+        }
+        $withRelease.Add($arg)
+    }
+    if (-not $inserted) { $withRelease.Add('--release') }
+    $rest = $withRelease.ToArray()
 }
 $env:WINFSP_DLL_OUTPUT_PATH = Join-Path $projectRoot "target\$profileDir"
 

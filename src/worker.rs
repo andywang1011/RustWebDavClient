@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use cpui::Waker;
 
-use crate::webdav::{ConnectionProfile, DavClient, DavItem};
+use crate::webdav::{ConnectionProfile, DavClient, DavError, DavItem, ErrorCategory};
 
 /// A single unit of remote work.
 pub enum Job {
@@ -52,15 +52,25 @@ pub enum Job {
     },
 }
 
+/// Why a reachability probe failed.
+#[derive(Debug, Clone)]
+pub struct ProbeFailure {
+    pub category: ErrorCategory,
+    pub error: String,
+}
+
 /// What a job reports back. `id` correlates progress with the active transfer.
 pub enum Event {
     Connected {
         result: Result<Arc<DavClient>, String>,
         listing: Option<Result<Vec<DavItem>, String>>,
     },
+    /// Reachability probe result. On failure `category` and `error` explain
+    /// why, so the service card can say "wrong password" instead of the
+    /// misleading "server unreachable".
     Probed {
         id: String,
-        reachable: bool,
+        result: Result<(), ProbeFailure>,
     },
     Listed(Result<Vec<DavItem>, String>),
     Downloaded {
@@ -149,12 +159,16 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
             }
         }
         Job::Probe { id, profile } => {
-            // Same handshake as Connect, but no client/listing is kept: the
-            // service list only needs a yes/no answer.
-            let reachable = DavClient::connect(&profile)
+            // Same handshake as Connect, but no client/listing is kept. Keep
+            // the error classification so an HTTP 401 is not reported as a
+            // dead server.
+            let result = DavClient::connect(&profile)
                 .and_then(|client| client.list("/", 1).map(|_| ()))
-                .is_ok();
-            Some(Event::Probed { id, reachable })
+                .map_err(|error: DavError| ProbeFailure {
+                    category: error.category(),
+                    error: error.to_string(),
+                });
+            Some(Event::Probed { id, result })
         }
         Job::List { client, path } => {
             let result = client.list(&path, 1).map_err(|e| e.to_string());

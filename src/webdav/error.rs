@@ -38,6 +38,48 @@ impl fmt::Display for DavError {
     }
 }
 
+/// A coarse, user-facing reason for a failed operation. Keeps the full
+/// `DavError` available for logs while letting the UI say something precise
+/// (for example "wrong password" instead of "server unreachable").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    /// 401 / 403 — credentials were rejected by the server.
+    Authentication,
+    /// Connection, DNS or TLS failure — the server could not be reached.
+    Network,
+    /// Bad URL, malformed XML, protocol mismatch, local I/O, other HTTP status.
+    Other,
+}
+
+impl ErrorCategory {
+    /// A short label suitable for a service card badge.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Authentication => "用户名或密码错误",
+            Self::Network => "服务器不可达",
+            Self::Other => "连接失败",
+        }
+    }
+}
+
+impl DavError {
+    pub fn category(&self) -> ErrorCategory {
+        match self {
+            DavError::Http {
+                status: 401 | 403, ..
+            } => ErrorCategory::Authentication,
+            DavError::Transport(_) => ErrorCategory::Network,
+            _ => ErrorCategory::Other,
+        }
+    }
+
+    /// True for 401/403. Callers must not retry these automatically: repeated
+    /// bad credentials can get the client IP blocked by the server.
+    pub fn is_auth(&self) -> bool {
+        self.category() == ErrorCategory::Authentication
+    }
+}
+
 impl std::error::Error for DavError {}
 
 impl From<reqwest::Error> for DavError {
@@ -65,5 +107,41 @@ impl From<roxmltree::Error> for DavError {
 impl From<std::io::Error> for DavError {
     fn from(err: std::io::Error) -> Self {
         DavError::Io(err.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DavError, ErrorCategory};
+
+    #[test]
+    fn auth_statuses_are_classified_as_authentication() {
+        for status in [401, 403] {
+            let error = DavError::Http {
+                status,
+                method: "PROPFIND",
+                detail: "Unauthorized".into(),
+            };
+            assert_eq!(error.category(), ErrorCategory::Authentication);
+            assert_eq!(error.category().label(), "用户名或密码错误");
+        }
+    }
+
+    #[test]
+    fn transport_failures_are_classified_as_network() {
+        let error = DavError::Transport("connection refused".into());
+        assert_eq!(error.category(), ErrorCategory::Network);
+        assert_eq!(error.category().label(), "服务器不可达");
+    }
+
+    #[test]
+    fn other_statuses_are_not_mistaken_for_auth_or_network() {
+        let error = DavError::Http {
+            status: 500,
+            method: "PROPFIND",
+            detail: "Server Error".into(),
+        };
+        assert_eq!(error.category(), ErrorCategory::Other);
+        assert_eq!(error.category().label(), "连接失败");
     }
 }

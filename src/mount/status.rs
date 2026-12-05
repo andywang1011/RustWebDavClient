@@ -86,6 +86,111 @@ pub fn mounts_dir() -> PathBuf {
     spool_dir().join("mounts")
 }
 
+/// How long an unmount marker stays trustworthy. A marker older than this is
+/// discarded, so a leftover file can never suppress a future crash restart.
+pub const SUPPRESS_TTL_SECS: u64 = 120;
+
+/// Written just before an intentional unmount. The supervisor compares `pid`
+/// with the child it was waiting on: a match means a user-initiated stop, a
+/// mismatch (or no marker) means a crash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suppression {
+    pub pid: u32,
+    pub ts: u64,
+}
+
+pub fn suppress_dir() -> PathBuf {
+    spool_dir().join("suppress")
+}
+
+fn suppression_path_at(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{}.json", sanitize_id(id)))
+}
+
+/// Record an intentional unmount of `pid`, replacing any older marker for the
+/// same service. Atomically enough for its purpose: the supervisor only reads
+/// it after the child has already exited.
+pub fn write_suppression_at(dir: &Path, id: &str, pid: u32) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let payload = serde_json::to_vec(&Suppression {
+        pid,
+        ts: now_secs(),
+    })
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    fs::write(suppression_path_at(dir, id), payload)
+}
+
+pub fn write_suppression(id: &str, pid: u32) -> io::Result<()> {
+    write_suppression_at(&suppress_dir(), id, pid)
+}
+
+/// Consume the marker for `id` if it belongs to `pid` and is still fresh.
+/// Foreign or expired markers are deleted too, so they cannot accumulate or
+/// accidentally suppress a later mount of the same service.
+pub fn take_suppression_at(dir: &Path, id: &str, pid: u32, now: u64) -> bool {
+    let path = suppression_path_at(dir, id);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let parsed = serde_json::from_str::<Suppression>(&text).ok();
+    let matched = parsed
+        .as_ref()
+        .is_some_and(|marker| marker.pid == pid && now.abs_diff(marker.ts) < SUPPRESS_TTL_SECS);
+    let _ = fs::remove_file(&path);
+    matched
+}
+
+pub fn take_suppression(id: &str, pid: u32) -> bool {
+    take_suppression_at(&suppress_dir(), id, pid, now_secs())
+}
+
+/// Supervisor-wide idle marker. Written when the supervisor exits because
+/// every watched service was intentionally unmounted. The GUI honours it so
+/// it does not immediately spawn a replacement (which would remount the very
+/// services the user just stopped). Any explicit mount operation clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleMarker {
+    pub ts: u64,
+}
+
+fn idle_marker_path_at(dir: &Path) -> PathBuf {
+    dir.join("idle.json")
+}
+
+pub fn idle_marker_path() -> PathBuf {
+    idle_marker_path_at(&spool_dir())
+}
+
+pub fn write_idle_at(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let payload = serde_json::to_vec(&IdleMarker { ts: now_secs() })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    fs::write(idle_marker_path_at(dir), payload)
+}
+
+pub fn write_idle() -> io::Result<()> {
+    write_idle_at(&spool_dir())
+}
+
+pub fn clear_idle_at(dir: &Path) {
+    let _ = fs::remove_file(idle_marker_path_at(dir));
+}
+
+pub fn clear_idle() {
+    clear_idle_at(&spool_dir());
+}
+
+pub fn is_idle_at(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(idle_marker_path_at(dir)) else {
+        return false;
+    };
+    serde_json::from_str::<IdleMarker>(&text).is_ok()
+}
+
+pub fn is_idle() -> bool {
+    is_idle_at(&spool_dir())
+}
+
 /// Keep status file names inside the directory and ASCII-safe.
 fn sanitize_id(id: &str) -> String {
     let safe: String = id
@@ -399,8 +504,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        MountState, MountStatus, collect_at, is_fresh, is_valid, now_secs, process_alive,
-        process_creation_unix, read_status_at, remove_status_at, write_status_at,
+        MountState, MountStatus, SUPPRESS_TTL_SECS, Suppression, clear_idle_at, collect_at,
+        idle_marker_path_at, is_fresh, is_idle_at, is_valid, now_secs, process_alive,
+        process_creation_unix, read_status_at, remove_status_at, suppression_path_at,
+        take_suppression_at, write_idle_at, write_status_at, write_suppression_at,
     };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -522,6 +629,72 @@ mod tests {
         let (live, stale) = collect_at(&dir, &known, 100, |_: u32, _: u64| true);
         assert!(live.is_empty());
         assert_eq!(stale.len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn suppression_marker_is_consumed_once() {
+        let dir = temp_dir();
+        write_suppression_at(&dir, "svc_a", 4242).expect("write");
+        assert!(take_suppression_at(&dir, "svc_a", 4242, now_secs()));
+        // A second look cannot suppress the same exit twice.
+        assert!(!take_suppression_at(&dir, "svc_a", 4242, now_secs()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn suppression_marker_records_pid_and_timestamp() {
+        let dir = temp_dir();
+        write_suppression_at(&dir, "svc_a", 77).expect("write");
+        let text =
+            std::fs::read_to_string(suppression_path_at(&dir, "svc_a")).expect("read marker");
+        let marker: Suppression = serde_json::from_str(&text).expect("parse marker");
+        assert_eq!(marker.pid, 77);
+        assert!(marker.ts <= now_secs());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn foreign_pid_or_expired_marker_is_discarded() {
+        let dir = temp_dir();
+        // A leftover marker from an earlier mount must not suppress this exit.
+        write_suppression_at(&dir, "svc_a", 100).expect("write");
+        assert!(!take_suppression_at(&dir, "svc_a", 999, now_secs()));
+        assert!(!take_suppression_at(&dir, "svc_a", 100, now_secs()));
+
+        // Even a matching PID is ignored once the marker has aged out.
+        write_suppression_at(&dir, "svc_b", 200).expect("write");
+        let future = now_secs() + SUPPRESS_TTL_SECS + 1;
+        assert!(!take_suppression_at(&dir, "svc_b", 200, future));
+        assert!(!suppression_path_at(&dir, "svc_b").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn idle_marker_roundtrip_and_clear() {
+        let dir = temp_dir();
+        assert!(!is_idle_at(&dir));
+        write_idle_at(&dir).expect("write idle marker");
+        assert!(is_idle_at(&dir));
+        clear_idle_at(&dir);
+        assert!(!is_idle_at(&dir));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_idle_marker_is_not_idle() {
+        let dir = temp_dir();
+        std::fs::write(idle_marker_path_at(&dir), "{ not json").expect("write corrupt");
+        assert!(!is_idle_at(&dir));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_suppression_marker_is_discarded() {
+        let dir = temp_dir();
+        std::fs::write(suppression_path_at(&dir, "svc_a"), "{ not json").expect("write");
+        assert!(!take_suppression_at(&dir, "svc_a", 1, now_secs()));
+        assert!(!suppression_path_at(&dir, "svc_a").exists());
         std::fs::remove_dir_all(dir).ok();
     }
 
