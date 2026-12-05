@@ -17,8 +17,26 @@ $ErrorActionPreference = 'Stop'
 
 $vsRoot = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
 $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
-$cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-$libclangDir = Join-Path $env:LOCALAPPDATA 'WebDavClient\libclang'
+
+# The installation may live under a different account than the caller.
+$cargoCandidates = @(
+    (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'),
+    'C:\Users\ssptest\.cargo\bin\cargo.exe'
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+$cargoExe = $cargoCandidates | Select-Object -First 1
+if (-not $cargoExe) {
+    throw "cargo.exe not found. Expected in %USERPROFILE%\.cargo\bin or C:\Users\ssptest\.cargo\bin"
+}
+$cargoHome = Split-Path (Split-Path $cargoExe -Parent) -Parent
+$rustupHome = Join-Path (Split-Path $cargoHome -Parent) '.rustup'
+$env:CARGO_HOME = $cargoHome
+$env:RUSTUP_HOME = $rustupHome
+
+$libclangCandidates = @(
+    (Join-Path $env:LOCALAPPDATA 'WebDavClient\libclang\libclang.dll'),
+    'C:\Users\ssptest\AppData\Local\WebDavClient\libclang\libclang.dll'
+) | Where-Object { $_ -and (Test-Path $_) }
+$libclangDll = $libclangCandidates | Select-Object -First 1
 
 $msvcRoot = Join-Path $vsRoot 'VC\Tools\MSVC'
 $sdkLibRoot = Join-Path $sdkRoot 'Lib'
@@ -38,7 +56,7 @@ $sdk = Get-ChildItem $sdkLibRoot -Directory |
     Select-Object -First 1
 
 $msvcBin = Join-Path $msvc.FullName 'bin\Hostx64\x64'
-$env:PATH = "$cargoBin;$msvcBin;$env:PATH"
+$env:PATH = "$(Split-Path $cargoExe -Parent);$msvcBin;$env:PATH"
 $env:INCLUDE = @(
     (Join-Path $msvc.FullName 'include'),
     (Join-Path $sdkRoot "Include\$($sdk.Name)\ucrt"),
@@ -52,8 +70,8 @@ $env:LIB = @(
 ) -join ';'
 
 # winfsp-sys uses bindgen, which needs libclang at build time.
-if (Test-Path (Join-Path $libclangDir 'libclang.dll')) {
-    $env:LIBCLANG_PATH = $libclangDir
+if ($libclangDll) {
+    $env:LIBCLANG_PATH = Split-Path $libclangDll -Parent
 }
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -64,7 +82,7 @@ Push-Location $projectRoot
 try {
     $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
     $ErrorActionPreference = 'Continue'
-    & cargo build --features winfsp @CargoArgs
+    & $cargoExe build --features winfsp @CargoArgs
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
