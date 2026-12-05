@@ -12,6 +12,10 @@ use crate::webdav::ConnectionProfile;
 pub struct Config {
     pub profiles: Vec<ConnectionProfile>,
     pub last_profile: usize,
+    /// Whether the logon task / Run key is registered. Persisted as the
+    /// switch's state so startup never touches the system or creates tasks.
+    #[serde(default)]
+    pub autostart_enabled: bool,
 }
 
 impl Config {
@@ -209,6 +213,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A"), profile("B")],
             last_profile: 1,
+            ..Default::default()
         };
         let index = config.upsert(1, profile("renamed"));
         assert_eq!(index, 1);
@@ -222,6 +227,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A")],
             last_profile: 0,
+            ..Default::default()
         };
         let index = config.upsert(usize::MAX, profile("B"));
         assert_eq!(index, 1);
@@ -235,6 +241,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A"), profile("B")],
             last_profile: 0,
+            ..Default::default()
         };
         assert!(config.migrate());
         assert!(!config.migrate(), "second migration must be a no-op");
@@ -257,6 +264,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![first, profile("B")],
             last_profile: 0,
+            ..Default::default()
         };
         config.migrate();
 
@@ -274,6 +282,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![a, b],
             last_profile: 0,
+            ..Default::default()
         };
         config.migrate();
 
@@ -287,6 +296,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A")],
             last_profile: 7,
+            ..Default::default()
         };
         config.migrate();
         assert_eq!(config.last_profile, 0);
@@ -297,6 +307,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A"), profile("B")],
             last_profile: 0,
+            ..Default::default()
         };
         config.migrate();
         let id = config.profiles[1].id.clone();
@@ -310,6 +321,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A")],
             last_profile: 0,
+            ..Default::default()
         };
         config.migrate();
         let mut added = profile("B");
@@ -330,6 +342,7 @@ mod tests {
         let mut config = Config {
             profiles: vec![profile("A"), profile("B"), profile("C")],
             last_profile: 2,
+            ..Default::default()
         };
         config.migrate();
         let id = config.profiles[1].id.clone();
@@ -351,6 +364,29 @@ mod tests {
         used.insert('Z');
         used.insert('Y');
         assert_eq!(assign_drive(&system, &used), Some('X'));
+    }
+
+    #[test]
+    fn autostart_switch_defaults_to_off() {
+        let config = Config::default();
+        assert!(!config.autostart_enabled);
+
+        // A config written before the switch existed must deserialize with
+        // the switch off — loading it must never register a task.
+        let legacy = r#"{"profiles":[],"last_profile":0}"#;
+        let config: Config = serde_json::from_str(legacy).expect("legacy config");
+        assert!(!config.autostart_enabled);
+    }
+
+    #[test]
+    fn autostart_switch_round_trips() {
+        let config = Config {
+            autostart_enabled: true,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&config).expect("serialize");
+        let restored: Config = serde_json::from_str(&text).expect("deserialize");
+        assert!(restored.autostart_enabled);
     }
 
     #[test]

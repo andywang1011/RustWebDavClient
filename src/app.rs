@@ -16,6 +16,7 @@ use crate::mount::{
     self,
     status::{self as mount_status, MountState, MountStatus},
 };
+use crate::task;
 use crate::webdav::{AuthKind, ConnectionProfile, DavClient, DavItem, join, parent};
 use crate::worker::{Event, Job, Worker};
 
@@ -989,10 +990,14 @@ impl ClientApp {
             None => "尚未扫描".into(),
         };
 
+        // Persisted switch state: startup reads the config and never touches
+        // the system. Only an explicit toggle registers or removes the task.
+        let mut autostart_enabled = self.config.autostart_enabled;
         ui.column().fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.title("WebDAV 服务");
                 ui.spacer();
+                ui.switch(&mut autostart_enabled, "开机挂载");
                 if ui
                     .button("刷新状态")
                     .icon(IconName::Refresh)
@@ -1131,6 +1136,39 @@ impl ClientApp {
                 ui.text(&self.status).muted().text_sm();
             });
         });
+
+        // The switch is applied only after the user changes it. On failure
+        // the config is left untouched, so the next frame restores the old
+        // position — the UI always reflects what is actually registered.
+        if autostart_enabled != self.config.autostart_enabled {
+            let enabled = autostart_enabled;
+            let result = if enabled {
+                task::install()
+            } else {
+                task::uninstall()
+            };
+            match result {
+                Ok(_) => {
+                    self.config.autostart_enabled = enabled;
+                    match config::save(&self.config) {
+                        // Keep the banner short; the detailed backend message
+                        // stays in the log / dialog, not in the status line.
+                        Ok(()) => {
+                            self.status = if enabled {
+                                "开机自动挂载---启用"
+                            } else {
+                                "开机自动挂载---取消"
+                            }
+                            .into()
+                        }
+                        Err(error) => {
+                            self.status = format!("保存开关状态失败：{error}");
+                        }
+                    }
+                }
+                Err(error) => self.status = format!("开机自动挂载失败：{error}"),
+            }
+        }
     }
 
     fn edit_view(&mut self, ui: &mut Ui<'_>) {
@@ -1742,6 +1780,7 @@ mod tests {
                 ..Default::default()
             }],
             last_profile: 0,
+            ..Default::default()
         };
         config.migrate();
         let mut app = ClientApp::new(config);
