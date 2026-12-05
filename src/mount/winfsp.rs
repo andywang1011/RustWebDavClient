@@ -1,11 +1,14 @@
-//! Minimal read-only WinFsp backend. Directory metadata comes from PROPFIND
-//! and file reads are served with ranged GET requests; no temp files are used.
+//! WinFsp backend. Reads are served from WebDAV directly (or from a local
+//! spool while a file is being written); writes are spooled to a temporary
+//! file and flushed to the server with PUT on `flush`.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
 use std::os::windows::ffi::OsStrExt;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ::winfsp::FspError;
 use ::winfsp::filesystem::{
@@ -25,9 +28,16 @@ use crate::webdav::{
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_WRITE_BITS: u32 = 0x0000_0002 | 0x0000_0004 | 0x4000_0000;
+const CLEANUP_FLAG_DELETE: u32 = 0x0000_0001;
 
 fn ntstatus(status: windows::Win32::Foundation::NTSTATUS) -> FspError {
     FspError::NTSTATUS(status.0)
+}
+
+fn io_error(_: std::io::Error) -> FspError {
+    ntstatus(STATUS_IO_DEVICE_ERROR)
 }
 
 fn map_dav_error(error: DavError) -> FspError {
@@ -72,12 +82,7 @@ fn hash_path(path: &str) -> u64 {
     value
 }
 
-fn file_info_for(item: &DavItem) -> FileInfo {
-    let size = if item.is_dir {
-        0
-    } else {
-        item.size.unwrap_or(0)
-    };
+fn file_info_with_size(item: &DavItem, size: u64) -> FileInfo {
     FileInfo {
         file_attributes: if item.is_dir {
             FILE_ATTRIBUTE_DIRECTORY
@@ -91,22 +96,56 @@ fn file_info_for(item: &DavItem) -> FileInfo {
     }
 }
 
+fn file_info_for(item: &DavItem) -> FileInfo {
+    file_info_with_size(
+        item,
+        if item.is_dir {
+            0
+        } else {
+            item.size.unwrap_or(0)
+        },
+    )
+}
+
+fn set_open_name(file_info: &mut OpenFileInfo, item: &DavItem) {
+    if !item.is_dir {
+        let wide: Vec<u16> = OsStr::new(&item.name).encode_wide().collect();
+        file_info.set_normalized_name(&wide, Some(b'\\' as u16));
+    }
+}
+
+#[derive(Default)]
+struct HandleState {
+    spool: Option<PathBuf>,
+    dirty: bool,
+    delete_on_close: bool,
+}
+
 struct Handle {
-    path: String,
+    path: RwLock<String>,
     is_dir: bool,
     dir_buffer: Option<DirBuffer>,
+    state: Mutex<HandleState>,
+}
+
+impl Handle {
+    fn path(&self) -> String {
+        self.path.read().unwrap().clone()
+    }
 }
 
 struct DavFs {
     client: Arc<DavClient>,
     cache: RwLock<HashMap<String, Vec<DavItem>>>,
+    spool_dir: PathBuf,
 }
 
 impl DavFs {
-    fn new(client: Arc<DavClient>) -> Self {
+    fn new(client: Arc<DavClient>, spool_dir: PathBuf) -> Self {
         Self {
             client,
             cache: RwLock::new(HashMap::new()),
+            spool_dir,
         }
     }
 
@@ -133,6 +172,79 @@ impl DavFs {
             .find(|item| item.name == name || normalize(&item.path) == path)
             .ok_or_else(|| ntstatus(STATUS_OBJECT_NAME_NOT_FOUND))
     }
+
+    fn invalidate(&self, path: &str) {
+        let mut cache = self.cache.write().unwrap();
+        cache.remove(path);
+        if let Some(directory) = parent(path) {
+            cache.remove(&directory);
+        }
+        cache.remove("/");
+    }
+
+    fn spool_path(&self, path: &str) -> PathBuf {
+        self.spool_dir.join(format!("{:016x}.tmp", hash_path(path)))
+    }
+
+    /// Ensure a writable local copy exists. Missing remote files start empty.
+    fn ensure_spool(&self, path: &str) -> Result<PathBuf> {
+        let spool = self.spool_path(path);
+        if spool.exists() {
+            return Ok(spool);
+        }
+        match self.client.download(path, &spool, |_, _| {}) {
+            Ok(()) => Ok(spool),
+            Err(DavError::Http { status: 404, .. }) => {
+                File::create(&spool).map_err(io_error)?;
+                Ok(spool)
+            }
+            Err(error) => Err(map_dav_error(error)),
+        }
+    }
+
+    fn spool_size(path: &PathBuf) -> Option<u64> {
+        std::fs::metadata(path).ok().map(|meta| meta.len())
+    }
+
+    /// A newly created file is not on the server yet, so metadata lookups must
+    /// fall back to a synthesized item while its spool is still dirty.
+    fn item_for_path(&self, path: &str) -> DavItem {
+        self.lookup(path).unwrap_or_else(|_| DavItem {
+            path: path.to_owned(),
+            name: file_name(path).to_owned(),
+            is_dir: false,
+            size: None,
+            modified: None,
+            content_type: None,
+            etag: None,
+        })
+    }
+
+    fn commit_spool(&self, path: &str, spool: &Path) -> Result<()> {
+        self.client
+            .upload(path, spool, |_, _| {})
+            .map_err(map_dav_error)
+    }
+
+    fn info_for_handle(&self, handle: &Handle) -> Result<FileInfo> {
+        let path = handle.path();
+        let item = self.item_for_path(&path);
+        let size = handle
+            .state
+            .lock()
+            .unwrap()
+            .spool
+            .as_ref()
+            .and_then(Self::spool_size)
+            .unwrap_or_else(|| {
+                if item.is_dir {
+                    0
+                } else {
+                    item.size.unwrap_or(0)
+                }
+            });
+        Ok(file_info_with_size(&item, size))
+    }
 }
 
 impl FileSystemContext for DavFs {
@@ -156,31 +268,128 @@ impl FileSystemContext for DavFs {
         &self,
         file_name: &U16CStr,
         _create_options: u32,
-        _granted_access: u32,
+        granted_access: u32,
         file_info: &mut OpenFileInfo,
     ) -> Result<Self::FileContext> {
         let path = win_to_dav(file_name);
         let item = self.lookup(&path)?;
-        *file_info.as_mut() = file_info_for(&item);
-        if !item.is_dir {
-            let wide: Vec<u16> = OsStr::new(&item.name).encode_wide().collect();
-            file_info.set_normalized_name(&wide, Some(b'\\' as u16));
+        let mut state = HandleState::default();
+        if !item.is_dir && granted_access & FILE_WRITE_BITS != 0 {
+            state.spool = Some(self.ensure_spool(&path)?);
         }
+        *file_info.as_mut() = file_info_with_size(
+            &item,
+            state
+                .spool
+                .as_ref()
+                .and_then(Self::spool_size)
+                .unwrap_or_else(|| item.size.unwrap_or(0)),
+        );
+        set_open_name(file_info, &item);
         Ok(Handle {
-            path,
+            path: RwLock::new(path),
             is_dir: item.is_dir,
-            dir_buffer: if item.is_dir {
-                Some(DirBuffer::new())
-            } else {
-                None
-            },
+            dir_buffer: item.is_dir.then(DirBuffer::new),
+            state: Mutex::new(state),
+        })
+    }
+
+    fn create(
+        &self,
+        file_name: &U16CStr,
+        create_options: u32,
+        _granted_access: u32,
+        _file_attributes: u32,
+        _security_descriptor: Option<&[c_void]>,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        _extra_buffer_is_reparse_point: bool,
+        file_info: &mut OpenFileInfo,
+    ) -> Result<Self::FileContext> {
+        let path = win_to_dav(file_name);
+        let is_dir = create_options & FILE_DIRECTORY_FILE != 0;
+        let mut state = HandleState::default();
+
+        let item = if is_dir {
+            if self.lookup(&path).is_err() {
+                self.client.mkdir(&path).map_err(map_dav_error)?;
+                self.invalidate(&path);
+            }
+            root_item()
+        } else {
+            let spool = self.spool_path(&path);
+            File::create(&spool).map_err(io_error)?;
+            state.spool = Some(spool);
+            state.dirty = true;
+            self.lookup(&path).unwrap_or_else(|_| DavItem {
+                path: path.clone(),
+                name: crate::webdav::file_name(&path).to_owned(),
+                is_dir: false,
+                size: Some(0),
+                modified: None,
+                content_type: None,
+                etag: None,
+            })
+        };
+
+        *file_info.as_mut() = file_info_with_size(&item, 0);
+        set_open_name(file_info, &item);
+        Ok(Handle {
+            path: RwLock::new(path),
+            is_dir,
+            dir_buffer: is_dir.then(DirBuffer::new),
+            state: Mutex::new(state),
         })
     }
 
     fn close(&self, _context: Self::FileContext) {}
 
+    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+        let (path, spool, dirty, delete) = {
+            let mut state = context.state.lock().unwrap();
+            let delete = state.delete_on_close || flags & CLEANUP_FLAG_DELETE != 0;
+            state.delete_on_close = false;
+            (context.path(), state.spool.take(), state.dirty, delete)
+        };
+        // WinFsp does not guarantee a flush before close; upload here as a
+        // fallback so "open -> write -> close" works like a normal file.
+        if !delete
+            && dirty
+            && let Some(spool) = &spool
+        {
+            if let Err(error) = self.commit_spool(&path, spool) {
+                eprintln!("写回 {path} 失败：{error:?}");
+            } else {
+                self.invalidate(&path);
+            }
+        }
+        if delete {
+            let _ = self.client.delete(&path);
+            self.invalidate(&path);
+        }
+        if let Some(spool) = spool {
+            let _ = std::fs::remove_file(spool);
+        }
+    }
+
+    fn flush(&self, context: Option<&Self::FileContext>, _file_info: &mut FileInfo) -> Result<()> {
+        let Some(context) = context else {
+            return Ok(());
+        };
+        let (path, spool, dirty) = {
+            let state = context.state.lock().unwrap();
+            (context.path(), state.spool.clone(), state.dirty)
+        };
+        if let (Some(spool), true) = (spool, dirty) {
+            self.commit_spool(&path, &spool)?;
+            context.state.lock().unwrap().dirty = false;
+            self.invalidate(&path);
+        }
+        Ok(())
+    }
+
     fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> Result<()> {
-        *file_info = file_info_for(&self.lookup(&context.path)?);
+        *file_info = self.info_for_handle(context)?;
         Ok(())
     }
 
@@ -194,7 +403,7 @@ impl FileSystemContext for DavFs {
         if !context.is_dir {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
-        let items = self.list(&context.path)?;
+        let items = self.list(&context.path())?;
         let buffer_handle = context
             .dir_buffer
             .as_ref()
@@ -203,7 +412,7 @@ impl FileSystemContext for DavFs {
 
         let mut entry: DirInfo<255> = DirInfo::new();
         entry.reset();
-        *entry.file_info_mut() = file_info_for(&self.lookup(&context.path)?);
+        *entry.file_info_mut() = self.info_for_handle(context)?;
         entry.set_name_raw([b'.' as u16].as_slice())?;
         lock.write(&mut entry)?;
 
@@ -226,7 +435,13 @@ impl FileSystemContext for DavFs {
         if context.is_dir {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
-        let size = self.lookup(&context.path)?.size.unwrap_or(0);
+        if let Some(spool) = context.state.lock().unwrap().spool.clone() {
+            let mut file = File::open(spool).map_err(io_error)?;
+            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            let read = file.read(buffer).map_err(io_error)?;
+            return Ok(read as u32);
+        }
+        let size = self.lookup(&context.path())?.size.unwrap_or(0);
         if offset >= size || buffer.is_empty() {
             return Err(ntstatus(STATUS_END_OF_FILE));
         }
@@ -236,9 +451,154 @@ impl FileSystemContext for DavFs {
         };
         let read = self
             .client
-            .download_range_to(&context.path, offset, len as u64, &mut writer)
+            .download_range_to(&context.path(), offset, len as u64, &mut writer)
             .map_err(map_dav_error)?;
         Ok(read as u32)
+    }
+
+    fn write(
+        &self,
+        context: &Self::FileContext,
+        buffer: &[u8],
+        offset: u64,
+        write_to_eof: bool,
+        _constrained_io: bool,
+        file_info: &mut FileInfo,
+    ) -> Result<u32> {
+        if context.is_dir {
+            return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
+        }
+        let path = context.path();
+        let spool = {
+            let mut state = context.state.lock().unwrap();
+            let spool = match state.spool.clone() {
+                Some(spool) => spool,
+                None => self.ensure_spool(&path)?,
+            };
+            state.spool = Some(spool.clone());
+            spool
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&spool)
+            .map_err(io_error)?;
+        let offset = if write_to_eof {
+            file.seek(SeekFrom::End(0)).map_err(io_error)?
+        } else {
+            offset
+        };
+        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        file.write_all(buffer).map_err(io_error)?;
+        file.flush().map_err(io_error)?;
+        let size = file.metadata().map_err(io_error)?.len();
+        context.state.lock().unwrap().dirty = true;
+
+        let item = self.item_for_path(&path);
+        *file_info = file_info_with_size(&item, size);
+        Ok(buffer.len() as u32)
+    }
+
+    fn set_file_size(
+        &self,
+        context: &Self::FileContext,
+        new_size: u64,
+        _set_allocation_size: bool,
+        file_info: &mut FileInfo,
+    ) -> Result<()> {
+        if context.is_dir {
+            return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
+        }
+        let path = context.path();
+        let spool = {
+            let mut state = context.state.lock().unwrap();
+            let spool = match state.spool.clone() {
+                Some(spool) => spool,
+                None => self.ensure_spool(&path)?,
+            };
+            state.spool = Some(spool.clone());
+            state.dirty = true;
+            spool
+        };
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&spool)
+            .map_err(io_error)?;
+        file.set_len(new_size).map_err(io_error)?;
+        let item = self.item_for_path(&path);
+        *file_info = file_info_with_size(&item, new_size);
+        Ok(())
+    }
+
+    fn overwrite(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        _replace_file_attributes: bool,
+        _allocation_size: u64,
+        _extra_buffer: Option<&[u8]>,
+        file_info: &mut FileInfo,
+    ) -> Result<()> {
+        if context.is_dir {
+            return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
+        }
+        let path = context.path();
+        let spool = {
+            let mut state = context.state.lock().unwrap();
+            let spool = match state.spool.clone() {
+                Some(spool) => spool,
+                None => self.ensure_spool(&path)?,
+            };
+            state.spool = Some(spool.clone());
+            state.dirty = true;
+            spool
+        };
+        File::create(&spool).map_err(io_error)?;
+        let item = self.item_for_path(&path);
+        *file_info = file_info_with_size(&item, 0);
+        Ok(())
+    }
+
+    fn set_delete(
+        &self,
+        context: &Self::FileContext,
+        _file_name: &U16CStr,
+        delete_file: bool,
+    ) -> Result<()> {
+        context.state.lock().unwrap().delete_on_close = delete_file;
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        context: &Self::FileContext,
+        file_name: &U16CStr,
+        new_file_name: &U16CStr,
+        replace_if_exists: bool,
+    ) -> Result<()> {
+        let from = win_to_dav(file_name);
+        let to = win_to_dav(new_file_name);
+        self.client
+            .move_to(&from, &to, replace_if_exists)
+            .map_err(map_dav_error)?;
+        *context.path.write().unwrap() = to.clone();
+        self.invalidate(&from);
+        self.invalidate(&to);
+        Ok(())
+    }
+
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        _creation_time: u64,
+        _last_access_time: u64,
+        _last_write_time: u64,
+        _last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> Result<()> {
+        *file_info = self.info_for_handle(context)?;
+        Ok(())
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> Result<()> {
@@ -253,7 +613,7 @@ struct SliceWriter<'a> {
     buffer: &'a mut [u8],
 }
 
-impl Write for SliceWriter<'_> {
+impl IoWrite for SliceWriter<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let len = data.len().min(self.buffer.len());
         let buffer = std::mem::take(&mut self.buffer);
@@ -276,6 +636,9 @@ pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<()
         .list("/", 1)
         .map_err(|e| format!("连接服务器失败：{e}"))?;
 
+    let spool_dir = std::env::temp_dir().join("webdav-client-spool");
+    std::fs::create_dir_all(&spool_dir).map_err(|e| format!("无法创建写入缓存目录：{e}"))?;
+
     let mut params = VolumeParams::new();
     params
         .filesystem_name("WebDAV")
@@ -283,7 +646,7 @@ pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<()
         .dir_info_timeout(1000);
 
     let mut host: FileSystemHost<DavFs, CoarseGuard> =
-        FileSystemHost::new(params, DavFs::new(client))
+        FileSystemHost::new(params, DavFs::new(client, spool_dir))
             .map_err(|e| format!("创建文件系统失败：{e:?}"))?;
     host.mount(drive.to_owned())
         .map_err(|e| format!("挂载 {drive} 失败：{e:?}"))?;

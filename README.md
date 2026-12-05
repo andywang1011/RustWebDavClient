@@ -96,7 +96,7 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 
 ## 可选：映射为网络磁盘（实验性）
 
-代码已加入 WinFsp 只读后端，使用 Cargo feature 隔离，默认构建不受影响：
+代码已加入 WinFsp 网络磁盘后端（支持读写），使用 Cargo feature 隔离，默认构建不受影响：
 
 ```powershell
 # 前置：WinFsp 驱动 + VS Build Tools（C++ 构建工具 + Windows 11 SDK）
@@ -104,7 +104,9 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 .\target\release\webdav-client.exe --mount X:
 ```
 
-`--mount X:` 使用图形界面里最后保存的连接；盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。当前后端支持目录浏览与文件读取（PROPFIND + Range GET），写入、删除、重命名、缓存失效尚未实现。
+`--mount X:` 使用图形界面里最后保存的连接；盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。
+
+当前支持：目录浏览（PROPFIND Depth:1 + 元数据缓存）、文件读取（Range GET）、新建文件/文件夹、写入并 PUT 写回、删除、重命名、缓存失效。写入采用本地 spool（`%TEMP%\webdav-client-spool`），关闭句柄时上传；这样能兼容 Windows 应用常见的「打开 → 写入 → 关闭 → 改名覆盖」流程。
 
 构建脚本会把 `winfsp-x64.dll` 复制到可执行文件同目录（运行时依赖它）。若要把 exe 复制到别处运行，必须连同该 DLL 一起复制。
 
@@ -119,6 +121,7 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 ## 已知限制
 
 - 未实现 RFC 4918 锁（LOCK / UNLOCK）与 RFC 6578 集合同步——上游库的这些功能尚未映射到 GUI。
+- 网络磁盘写入没有 ETag 条件写与冲突检测；同一路径并发写入采用「后写覆盖」，且不保留时间戳/ACL/备用数据流。
 - 未实现断点续传下载（Range 请求）和带条件头的写入。
 - 未实现 Windows 集成认证（NTLM/Negotiate），仅匿名 / Basic / Bearer。
 - COPY 已实现协议层，但未暴露为界面操作。
