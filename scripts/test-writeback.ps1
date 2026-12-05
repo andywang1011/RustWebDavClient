@@ -16,21 +16,21 @@ param(
     [int]$FailSeconds = 30,
     [int]$WaitTimeoutSeconds = 180,
     [switch]$KeepMount,
-    [switch]$KeepDialog
+    [switch]$KeepDialog,
+    [switch]$DebugBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 if (-not $ExePath) {
-    $candidates = @(
-        (Join-Path $projectRoot 'target\release\webdav-client.exe'),
-        (Join-Path $projectRoot 'target\debug\webdav-client.exe')
-    )
-    $ExePath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    # Match build-winfsp.ps1: Release by default, -DebugBuild for development.
+    $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
+    $ExePath = Join-Path $projectRoot "target\$profileDir\webdav-client.exe"
 }
 if (-not $ExePath -or -not (Test-Path $ExePath)) {
-    throw "找不到可执行文件。请先运行 scripts\build-winfsp.ps1 [--release]。"
+    $buildHint = if ($DebugBuild) { '-DebugBuild' } else { '' }
+    throw "找不到可执行文件。请先运行 scripts\build-winfsp.ps1 $buildHint。"
 }
 if (-not (Test-Path (Join-Path (Split-Path $ExePath -Parent) 'winfsp-x64.dll'))) {
     throw "exe 同目录缺少 winfsp-x64.dll，请先运行构建脚本。"

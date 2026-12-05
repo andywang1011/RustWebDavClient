@@ -1,19 +1,28 @@
 //! The cpui application: connection screen, file browser and all interactions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use cpui::{Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Ui};
+use cpui::{
+    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Tone, Ui,
+};
 use url::Url;
 
 use crate::config::{self, Config};
+use crate::mount::{
+    self,
+    status::{self as mount_status, MountState, MountStatus},
+};
 use crate::webdav::{AuthKind, ConnectionProfile, DavClient, DavItem, join, parent};
 use crate::worker::{Event, Job, Worker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
-    Connect,
+    Services,
+    Edit,
     Browser,
 }
 
@@ -24,6 +33,91 @@ enum Dialog {
     Rename,
 }
 
+/// What a row action in the service table asks the app to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowAction {
+    Browse,
+    Edit,
+    Mount,
+    Unmount,
+    Delete,
+}
+
+/// The badge shown in the service table. Mount state comes from status files;
+/// reachability is a separate, non-persisted probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceStatus {
+    Mounted,
+    Starting,
+    Failed(String),
+    Unmounted,
+}
+
+impl ServiceStatus {
+    fn from_mount(status: Option<&MountStatus>) -> Self {
+        match status.map(|status| status.state) {
+            Some(MountState::Mounted) => Self::Mounted,
+            Some(MountState::Starting) => Self::Starting,
+            Some(MountState::Failed) => Self::Failed(
+                status
+                    .and_then(|status| status.error.clone())
+                    .unwrap_or_else(|| "未知错误".into()),
+            ),
+            None => Self::Unmounted,
+        }
+    }
+
+    fn label(&self, reachable: Option<bool>) -> String {
+        match self {
+            Self::Mounted => "已挂载".into(),
+            Self::Starting => "启动中".into(),
+            Self::Failed(error) => {
+                let short: String = error.chars().take(24).collect();
+                format!("挂载失败：{short}")
+            }
+            Self::Unmounted => match reachable {
+                Some(false) => "服务器不可达".into(),
+                Some(true) => "未挂载".into(),
+                None => "检测中".into(),
+            },
+        }
+    }
+
+    fn tone(&self, reachable: Option<bool>) -> Tone {
+        match self {
+            Self::Mounted => Tone::Success,
+            Self::Starting => Tone::Accent,
+            Self::Failed(_) => Tone::Danger,
+            Self::Unmounted if reachable == Some(false) => Tone::Danger,
+            Self::Unmounted => Tone::Neutral,
+        }
+    }
+}
+
+/// Owned snapshot for one service row. cpui is immediate-mode: all data the
+/// table closure reads is collected before the closure runs, so the closure
+/// never borrows `self` mutably.
+#[derive(Debug, Clone)]
+struct ServiceRow {
+    id: String,
+    name: String,
+    url: String,
+    drive: String,
+    auto_mount: bool,
+    mount: ServiceStatus,
+    reachable: Option<bool>,
+}
+
+impl ServiceRow {
+    fn label(&self) -> String {
+        self.mount.label(self.reachable)
+    }
+
+    fn tone(&self) -> Tone {
+        self.mount.tone(self.reachable)
+    }
+}
+
 /// Everything on screen is derived from this struct; widgets never own state.
 pub struct ClientApp {
     config: Config,
@@ -32,9 +126,24 @@ pub struct ClientApp {
     view: View,
     dialog: Dialog,
 
-    // Connection form
+    // Service list
+    service_selected: Option<usize>,
+    mount_states: HashMap<String, MountStatus>,
+    /// Failed mounts write an error and exit. Keep the last message in memory
+    /// so the badge stays informative after the status file is cleaned up.
+    failures: HashMap<String, String>,
+    reachability: HashMap<String, Option<bool>>,
+    probing: HashSet<String>,
+    last_scan: Option<Instant>,
+    refresh_requested: bool,
+    browser_profile_id: Option<String>,
+    pending_delete_profile: Option<String>,
+
+    // Connection / edit form
     profile_index: usize,
     form: ConnectionProfile,
+    drive_choices: Vec<String>,
+    drive_choice_index: usize,
 
     // Browser
     client: Option<Arc<DavClient>>,
@@ -78,10 +187,21 @@ impl ClientApp {
         Self {
             config,
             worker: None,
-            view: View::Connect,
+            view: View::Services,
             dialog: Dialog::None,
+            service_selected: None,
+            mount_states: HashMap::new(),
+            failures: HashMap::new(),
+            reachability: HashMap::new(),
+            probing: HashSet::new(),
+            last_scan: None,
+            refresh_requested: false,
+            browser_profile_id: None,
+            pending_delete_profile: None,
             profile_index,
             form,
+            drive_choices: Vec::new(),
+            drive_choice_index: 0,
             client: None,
             path: "/".into(),
             history: Vec::new(),
@@ -104,32 +224,340 @@ impl ClientApp {
 
     // -- state transitions -------------------------------------------------
 
-    fn new_connection(&mut self) {
-        self.disconnect();
+    /// Available drive letters for the edit form. The current value is always
+    /// kept so editing an occupied drive does not silently change it.
+    fn build_drive_choices(&self) -> Vec<String> {
+        let mut choices = Vec::new();
+        if let Some(ch) = config::valid_letter(&self.form.drive) {
+            choices.push(format!("{ch}:"));
+        }
+        let system = config::system_drives();
+        let used: HashSet<char> = self
+            .config
+            .profiles
+            .iter()
+            .filter(|profile| profile.id != self.form.id)
+            .filter_map(|profile| config::valid_letter(&profile.drive))
+            .collect();
+        for ch in ('C'..='Z').rev() {
+            if !system.contains(&ch) && !used.contains(&ch) {
+                let drive = format!("{ch}:");
+                if !choices.contains(&drive) {
+                    choices.push(drive);
+                }
+            }
+        }
+        if choices.is_empty() {
+            choices.push(String::new());
+        }
+        choices
+    }
+
+    fn prepare_drive_choices(&mut self) {
+        let choices = self.build_drive_choices();
+        self.drive_choice_index = choices
+            .iter()
+            .position(|drive| config::valid_letter(drive) == config::valid_letter(&self.form.drive))
+            .unwrap_or(0);
+        self.drive_choices = choices;
+    }
+
+    fn new_service(&mut self) {
         self.profile_index = usize::MAX;
         self.form = ConnectionProfile {
             url: "https://".into(),
             auth: AuthKind::Anonymous,
             ..Default::default()
         };
-        self.status = "新建连接".into();
+        self.view = View::Edit;
+        self.status = "新建服务".into();
+        self.prepare_drive_choices();
     }
 
-    /// Write the visible form back into the persisted profile list.
+    fn edit_service(&mut self, id: &str) {
+        let Some(index) = self.config.find_index_by_id(id) else {
+            return;
+        };
+        self.profile_index = index;
+        self.form = self.config.profiles[index].clone();
+        self.view = View::Edit;
+        self.status = format!("编辑服务：{}", self.form.display_name());
+        self.prepare_drive_choices();
+    }
+
+    fn browse_service(&mut self, id: &str) {
+        let Some(profile) = self.config.find_by_id(id).cloned() else {
+            return;
+        };
+        self.profile_index = self.config.find_index_by_id(id).unwrap_or(usize::MAX);
+        self.form = profile;
+        self.prepare_drive_choices();
+        self.start_connect();
+    }
+
+    fn remove_service(&mut self, id: &str) {
+        if self.mount_states.contains_key(id)
+            && let Err(error) = self.unmount_service(id)
+        {
+            self.status = format!("删除失败，无法卸载服务：{error}");
+            return;
+        }
+        let Some(removed) = self.config.remove_by_id(id) else {
+            return;
+        };
+        if let Err(error) = config::save(&self.config) {
+            self.status = format!("删除服务失败：{error}");
+            // Keep the in-memory removal visible, but tell the user that a
+            // restart will bring the service back.
+            self.config.profiles.push(removed);
+            return;
+        }
+        self.reachability.remove(id);
+        self.probing.remove(id);
+        self.mount_states.remove(id);
+        self.failures.remove(id);
+        self.status = format!("已删除服务：{}", removed.display_name());
+    }
+
+    /// Write the visible form back into the persisted profile list. A brand
+    /// new form is added via `add_profile` so it gets a stable id and drive.
     fn persist_form(&mut self) -> bool {
         let mut form = self.form.clone();
         form.url = form.url.trim().to_owned();
+        if let Some(drive) = self.drive_choices.get(self.drive_choice_index) {
+            form.drive = drive.clone();
+        }
         if form.name.trim().is_empty() {
             form.name = suggest_name(&form.url);
         }
-        let index = self.config.upsert(self.profile_index, form);
+        let index = if self.profile_index == usize::MAX {
+            self.config.add_profile(form)
+        } else {
+            self.config.upsert(self.profile_index, form)
+        };
         self.profile_index = index;
         self.config.last_profile = index;
+        self.form = self.config.profiles[index].clone();
         match config::save(&self.config) {
             Ok(()) => true,
             Err(error) => {
-                self.status = format!("保存连接失败：{error}");
+                self.status = format!("保存服务失败：{error}");
                 false
+            }
+        }
+    }
+
+    /// Three-level drive conflict check: config, live status, then system.
+    /// `except_id` is the service being (re)mounted; its own mapped drive is
+    /// not treated as a conflict.
+    fn drive_conflict(&self, drive: &str, except_id: Option<&str>) -> Option<String> {
+        let Some(ch) = config::valid_letter(drive) else {
+            return Some("盘符无效".into());
+        };
+        let other = except_id.unwrap_or("");
+        if self
+            .config
+            .profiles
+            .iter()
+            .any(|profile| profile.id != other && config::valid_letter(&profile.drive) == Some(ch))
+        {
+            return Some("盘符已被其他服务配置".into());
+        }
+        if self.mount_states.values().any(|status| {
+            status.profile_id != other && config::valid_letter(&status.drive) == Some(ch)
+        }) {
+            return Some("盘符已被其他挂载占用".into());
+        }
+        let own_drive = except_id
+            .and_then(|id| self.mount_states.get(id))
+            .and_then(|status| config::valid_letter(&status.drive))
+            == Some(ch);
+        if !own_drive && config::system_drives().contains(&ch) {
+            return Some("盘符已被系统占用".into());
+        }
+        None
+    }
+
+    fn mount_service(&mut self, id: &str) {
+        let Some(profile) = self.config.find_by_id(id).cloned() else {
+            return;
+        };
+        if profile.drive.trim().is_empty() {
+            self.status = "请先在配置中指定盘符".into();
+            return;
+        }
+        if let Some(reason) = self.drive_conflict(&profile.drive, Some(id)) {
+            self.status = format!("无法挂载 {}：{reason}", profile.display_name());
+            return;
+        }
+        match mount::spawn_mount(id, &profile.drive) {
+            Ok(_) => {
+                self.status = format!("正在挂载 {} → {}", profile.display_name(), profile.drive);
+                self.refresh_requested = true;
+            }
+            Err(error) => self.status = format!("启动挂载失败：{error}"),
+        }
+    }
+
+    fn unmount_service(&mut self, id: &str) -> Result<(), String> {
+        let Some(status) = self.mount_states.get(id).cloned() else {
+            return Err("服务当前未挂载".into());
+        };
+        mount::unmount(id, status.pid)?;
+        self.mount_states.remove(id);
+        self.failures.remove(id);
+        // The mount process is gone; do not let a stale status file reappear.
+        self.poll_mounts();
+        Ok(())
+    }
+
+    fn start_auto_mounts(&mut self) {
+        let candidates: Vec<String> = self
+            .config
+            .profiles
+            .iter()
+            .filter(|profile| profile.auto_mount && !self.mount_states.contains_key(&profile.id))
+            .map(|profile| profile.id.clone())
+            .collect();
+        for id in candidates {
+            let Some(profile) = self.config.find_by_id(&id).cloned() else {
+                continue;
+            };
+            if profile.drive.trim().is_empty() {
+                continue;
+            }
+            if let Some(reason) = self.drive_conflict(&profile.drive, Some(&id)) {
+                self.status = format!("自动挂载 “{}” 跳过：{reason}", profile.display_name());
+                continue;
+            }
+            match mount::spawn_mount(&id, &profile.drive) {
+                Ok(_) => {
+                    self.status =
+                        format!("自动挂载 {} → {}", profile.display_name(), profile.drive);
+                }
+                Err(error) => {
+                    self.status = format!("自动挂载 {} 失败：{error}", profile.display_name());
+                }
+            }
+        }
+    }
+
+    /// Save the form and, if the drive changed while the service was mounted,
+    /// remount on the new drive instead of leaving the old drive behind.
+    fn save_service(&mut self) -> bool {
+        let id = self.form.id.clone();
+        let old_drive = self
+            .config
+            .find_by_id(&id)
+            .map(|profile| profile.drive.clone());
+        let was_mounted = self.mount_states.contains_key(&id);
+        if !self.persist_form() {
+            return false;
+        }
+        let new_drive = self
+            .config
+            .find_by_id(&id)
+            .map(|profile| profile.drive.clone())
+            .unwrap_or_default();
+        if was_mounted && old_drive.as_deref() != Some(new_drive.as_str()) {
+            if let Err(error) = self.unmount_service(&id) {
+                self.status = format!("配置已保存，但卸载旧盘符失败：{error}");
+                return true;
+            }
+            self.mount_service(&id);
+            self.status = format!("已按新盘符 {new_drive} 重新挂载");
+        }
+        true
+    }
+
+    /// Rebuild the table's owned snapshot from config + status files + probes.
+    fn build_rows(&self) -> Vec<ServiceRow> {
+        self.config
+            .profiles
+            .iter()
+            .map(|profile| ServiceRow {
+                id: profile.id.clone(),
+                name: profile.display_name().to_owned(),
+                url: profile.url.clone(),
+                drive: profile.drive.clone(),
+                auto_mount: profile.auto_mount,
+                mount: match self.mount_states.get(&profile.id) {
+                    Some(status) => ServiceStatus::from_mount(Some(status)),
+                    None => self
+                        .failures
+                        .get(&profile.id)
+                        .cloned()
+                        .map(ServiceStatus::Failed)
+                        .unwrap_or(ServiceStatus::Unmounted),
+                },
+                reachable: self.reachability.get(&profile.id).copied().flatten(),
+            })
+            .collect()
+    }
+
+    /// Scan status files once. Stale files are deleted here (GUI is the only
+    /// reader that performs cleanup), and the live records are cached for the
+    /// next frame's badges.
+    fn poll_mounts(&mut self) {
+        let known: HashSet<String> = self
+            .config
+            .profiles
+            .iter()
+            .map(|profile| profile.id.clone())
+            .collect();
+        let (live, stale) = mount_status::collect_at(
+            &mount_status::mounts_dir(),
+            &known,
+            mount_status::now_secs(),
+            mount_status::process_alive,
+        );
+        for path in stale {
+            let _ = fs::remove_file(path);
+        }
+        self.mount_states = live
+            .into_iter()
+            .map(|status| (status.profile_id.clone(), status))
+            .collect();
+        for (id, status) in &self.mount_states {
+            if status.state == MountState::Failed {
+                self.failures.insert(
+                    id.clone(),
+                    status.error.clone().unwrap_or_else(|| "未知错误".into()),
+                );
+            } else {
+                self.failures.remove(id);
+            }
+        }
+        self.last_scan = Some(Instant::now());
+    }
+
+    fn poll_mounts_if_due(&mut self) {
+        let due = self
+            .last_scan
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if due {
+            self.poll_mounts();
+        }
+    }
+
+    /// Submit one reachability probe per service. `probing` prevents duplicate
+    /// network requests while an earlier probe is still in flight.
+    fn refresh_probes(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        let requests: Vec<(String, ConnectionProfile)> = self
+            .config
+            .profiles
+            .iter()
+            .filter(|profile| !self.probing.contains(&profile.id))
+            .map(|profile| (profile.id.clone(), profile.clone()))
+            .collect();
+        for (id, profile) in requests {
+            self.probing.insert(id.clone());
+            self.reachability.entry(id.clone()).or_insert(None);
+            if let Some(worker) = &mut self.worker {
+                worker.submit(Job::Probe { id, profile });
             }
         }
     }
@@ -360,6 +788,7 @@ impl ClientApp {
                 Event::Connected { result, listing } => match result {
                     Ok(client) => {
                         self.client = Some(client);
+                        self.browser_profile_id = Some(self.form.id.clone());
                         self.view = View::Browser;
                         self.path = "/".into();
                         self.history.clear();
@@ -377,9 +806,13 @@ impl ClientApp {
                     Err(error) => {
                         self.busy = None;
                         self.status = error;
-                        self.view = View::Connect;
+                        self.view = View::Edit;
                     }
                 },
+                Event::Probed { id, reachable } => {
+                    self.probing.remove(&id);
+                    self.reachability.insert(id, Some(reachable));
+                }
                 Event::Listed(result) => {
                     self.busy = None;
                     match result {
@@ -433,15 +866,25 @@ impl ClientApp {
 
     fn menu(&mut self, ui: &mut Ui<'_>) {
         ui.menu_bar().children(|ui| {
-            ui.menu("连接").children(|ui| {
+            ui.menu("服务").children(|ui| {
                 if ui
-                    .menu_item("新建连接…")
+                    .menu_item("添加服务…")
                     .shortcut(Shortcut::command('n'))
                     .clicked()
                 {
-                    self.new_connection();
+                    self.new_service();
+                }
+                if ui.menu_item("刷新状态").clicked() {
+                    self.refresh_requested = true;
                 }
                 ui.menu_separator();
+                if ui
+                    .menu_item("返回服务列表")
+                    .disabled(self.view == View::Services)
+                    .clicked()
+                {
+                    self.back_to_services();
+                }
                 if ui
                     .menu_item("断开连接")
                     .disabled(self.client.is_none())
@@ -450,7 +893,7 @@ impl ClientApp {
                     self.disconnect();
                 }
             });
-            if self.client.is_some() {
+            if self.client.is_some() && self.view == View::Browser {
                 ui.menu("操作").children(|ui| {
                     if ui
                         .menu_item("刷新")
@@ -503,9 +946,18 @@ impl ClientApp {
         });
     }
 
+    fn back_to_services(&mut self) {
+        self.view = View::Services;
+        self.busy = None;
+        // Restore the row the user came from, so "back" also means "here".
+        if let Some(id) = &self.browser_profile_id {
+            self.service_selected = self.config.find_index_by_id(id);
+        }
+    }
+
     fn disconnect(&mut self) {
         self.client = None;
-        self.view = View::Connect;
+        self.view = View::Services;
         self.items.clear();
         self.path = "/".into();
         self.history.clear();
@@ -525,43 +977,183 @@ impl ClientApp {
         }
     }
 
-    fn connect_view(&mut self, ui: &mut Ui<'_>) {
-        let choices: Vec<(usize, String)> = self
-            .config
-            .profiles
+    /// Main view: one row per saved WebDAV service.
+    fn services_view(&mut self, ui: &mut Ui<'_>) {
+        let rows = self.build_rows();
+        let mounted = rows
             .iter()
-            .enumerate()
-            .map(|(i, profile)| (i, profile.display_name().to_owned()))
-            .collect();
+            .filter(|row| matches!(row.mount, ServiceStatus::Mounted))
+            .count();
+        let last_scan = match self.last_scan {
+            Some(at) => format!("{} 秒前", at.elapsed().as_secs()),
+            None => "尚未扫描".into(),
+        };
 
+        ui.column().fill().p(16).gap(12).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                ui.title("WebDAV 服务");
+                ui.spacer();
+                if ui
+                    .button("刷新状态")
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    self.refresh_requested = true;
+                }
+                if ui
+                    .button("添加服务")
+                    .icon(IconName::Plus)
+                    .primary()
+                    .small()
+                    .clicked()
+                {
+                    self.new_service();
+                }
+            });
+
+            if rows.is_empty() {
+                ui.column().fill().center().gap(12).children(|ui| {
+                    ui.icon(IconName::Cloud);
+                    ui.title("还没有 WebDAV 服务");
+                    ui.text("添加一个服务后，可在这里浏览文件并挂载为网络磁盘。")
+                        .muted();
+                    if ui.button("添加第一个 WebDAV 服务").primary().clicked() {
+                        self.new_service();
+                    }
+                });
+            } else {
+                let columns = [
+                    TableColumn::new("名称").w(160),
+                    TableColumn::new("服务器地址"),
+                    TableColumn::new("自动挂载").w(96),
+                    TableColumn::new("盘符").w(72),
+                    TableColumn::new("状态").w(200),
+                    TableColumn::new("操作").w(260),
+                ];
+                // The table closure borrows these locals, never `self`, so
+                // cpui's immediate-mode borrows stay simple.
+                let mut toggles: Vec<bool> = rows.iter().map(|row| row.auto_mount).collect();
+                let mut action: Option<(usize, RowAction)> = None;
+
+                let table = ui
+                    .table(&columns, rows.len())
+                    .h_fill()
+                    .selected(&mut self.service_selected)
+                    .show(|row, i| {
+                        let service = &rows[i];
+                        row.cell(|ui| {
+                            ui.text(&service.name).truncate();
+                        });
+                        row.text(&service.url).muted().truncate();
+                        row.cell(|ui| {
+                            ui.switch(&mut toggles[i], "");
+                        });
+                        row.text(&service.drive).mono();
+                        row.cell(|ui| {
+                            ui.badge(service.label()).tone(service.tone());
+                        });
+                        row.cell(|ui| {
+                            ui.row().gap(4).children(|ui| {
+                                if ui.button("浏览").small().clicked() {
+                                    action = Some((i, RowAction::Browse));
+                                }
+                                if matches!(
+                                    service.mount,
+                                    ServiceStatus::Mounted | ServiceStatus::Starting
+                                ) {
+                                    if ui.button("卸载").small().outline().clicked() {
+                                        action = Some((i, RowAction::Unmount));
+                                    }
+                                } else if ui.button("挂载").small().outline().clicked() {
+                                    action = Some((i, RowAction::Mount));
+                                }
+                                if ui.button("配置").small().outline().clicked() {
+                                    action = Some((i, RowAction::Edit));
+                                }
+                                if ui.button("删除").small().outline().danger().clicked() {
+                                    action = Some((i, RowAction::Delete));
+                                }
+                            });
+                        });
+                    });
+                if let Some(row) = table.activated() {
+                    action = Some((row, RowAction::Browse));
+                }
+                let _ = table.response();
+
+                for (i, service) in rows.iter().enumerate() {
+                    if toggles[i] == service.auto_mount {
+                        continue;
+                    }
+                    if let Some(profile) = self
+                        .config
+                        .profiles
+                        .iter_mut()
+                        .find(|profile| profile.id == service.id)
+                    {
+                        profile.auto_mount = toggles[i];
+                    }
+                    match config::save(&self.config) {
+                        Ok(()) => self.status = format!("已更新 “{}” 的自动挂载", service.name),
+                        Err(error) => self.status = format!("保存自动挂载失败：{error}"),
+                    }
+                }
+
+                if let Some((index, action)) = action
+                    && let Some(service) = rows.get(index)
+                {
+                    let id = service.id.clone();
+                    match action {
+                        RowAction::Browse => self.browse_service(&id),
+                        RowAction::Edit => self.edit_service(&id),
+                        RowAction::Mount => self.mount_service(&id),
+                        RowAction::Unmount => {
+                            if let Err(error) = self.unmount_service(&id) {
+                                self.status = format!("卸载失败：{error}");
+                            }
+                        }
+                        RowAction::Delete => self.pending_delete_profile = Some(id),
+                    }
+                }
+            }
+
+            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                ui.text(format_args!(
+                    "{} 个服务 · {} 个已挂载 · 上次状态扫描：{last_scan}",
+                    rows.len(),
+                    mounted
+                ))
+                .muted()
+                .text_sm();
+                ui.spacer();
+                ui.text(&self.status).muted().text_sm();
+            });
+        });
+    }
+
+    fn edit_view(&mut self, ui: &mut Ui<'_>) {
         ui.column().fill().center().p(32).gap(16).children(|ui| {
             ui.card().w(480).p(28).children(|ui| {
-                ui.title("连接到 WebDAV 服务器");
-                ui.text("浏览、上传和管理远程文件").muted();
+                ui.title(if self.profile_index == usize::MAX {
+                    "添加 WebDAV 服务"
+                } else {
+                    "配置 WebDAV 服务"
+                });
+                ui.text("保存服务后可从列表浏览文件或挂载为网络磁盘")
+                    .muted();
                 ui.separator();
 
                 ui.form().children(|ui| {
-                    if !choices.is_empty() {
-                        ui.field("已保存的连接").children(|ui| {
-                            if ui
-                                .select(&mut self.profile_index, &choices)
-                                .w_fill()
-                                .changed()
-                                && let Some(profile) = self.config.profiles.get(self.profile_index)
-                            {
-                                self.form = profile.clone();
-                            }
-                        });
-                    }
-
                     ui.field("服务器地址").children(|ui| {
                         let submitted = ui
                             .text_input(&mut self.form.url)
                             .placeholder("https://dav.example.com/")
                             .w_fill()
                             .submitted();
-                        if submitted {
-                            self.start_connect();
+                        if submitted && self.save_service() {
+                            self.back_to_services();
                         }
                     });
 
@@ -582,13 +1174,27 @@ impl ClientApp {
                         });
                     }
 
-                    ui.field("连接名称").children(|ui| {
+                    ui.field("服务名称").children(|ui| {
                         ui.text_input(&mut self.form.name)
                             .placeholder("可选，便于下次识别")
                             .w_fill();
                     });
+
+                    ui.field("网络磁盘盘符").children(|ui| {
+                        let choices: Vec<(usize, String)> =
+                            self.drive_choices.iter().cloned().enumerate().collect();
+                        if choices.is_empty() {
+                            ui.text("无可用盘符").muted();
+                        } else {
+                            ui.select(&mut self.drive_choice_index, &choices).w_fill();
+                        }
+                    });
                 });
 
+                ui.switch(&mut self.form.auto_mount, "启动程序时自动挂载为网络磁盘");
+                ui.text("自动挂载在下次启动时生效；列表里可立即挂载 / 卸载。")
+                    .muted()
+                    .text_sm();
                 ui.checkbox(
                     &mut self.form.accept_invalid_certs,
                     "允许不受信任的 TLS 证书（仅用于测试环境）",
@@ -596,10 +1202,14 @@ impl ClientApp {
 
                 ui.separator();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("保存连接").outline().clicked() && self.persist_form() {
-                        self.status = format!("已保存连接：{}", self.form.name);
+                    if ui.button("取消").outline().clicked() {
+                        self.back_to_services();
                     }
-                    if ui.button("连接").primary().clicked() {
+                    if ui.button("保存").outline().clicked() && self.save_service() {
+                        self.status = format!("已保存服务：{}", self.form.display_name());
+                        self.back_to_services();
+                    }
+                    if ui.button("保存并浏览").primary().clicked() {
                         self.start_connect();
                     }
                 });
@@ -615,9 +1225,19 @@ impl ClientApp {
     }
 
     fn browser_view(&mut self, ui: &mut Ui<'_>) {
+        let browser_title = self
+            .browser_profile_id
+            .as_deref()
+            .and_then(|id| self.config.find_by_id(id))
+            .map(|profile| profile.display_name().to_owned())
+            .unwrap_or_else(|| "WebDAV 文件".into());
         ui.column().fill().p(16).gap(12).children(|ui| {
             // Toolbar
             ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.button("服务列表").outline().small().clicked() {
+                    self.back_to_services();
+                }
+                ui.text(&browser_title).truncate();
                 if ui
                     .button("返回")
                     .outline()
@@ -809,6 +1429,33 @@ impl ClientApp {
             // Dialog closes itself after confirmation.
         }
 
+        if let Some(id) = self.pending_delete_profile.clone() {
+            let name = self
+                .config
+                .find_by_id(&id)
+                .map(|profile| profile.display_name().to_owned())
+                .unwrap_or_default();
+            ui.open_dialog("delete_service");
+            ui.dialog("delete_service")
+                .title("删除服务")
+                .children(|ui| {
+                    ui.text(format_args!(
+                        "确定要删除 “{name}” 吗？此服务的连接配置将被移除。"
+                    ));
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            ui.close_dialog("delete_service");
+                            self.pending_delete_profile = None;
+                        }
+                        if ui.button("删除").danger().clicked() {
+                            self.remove_service(&id);
+                            ui.close_dialog("delete_service");
+                            self.pending_delete_profile = None;
+                        }
+                    });
+                });
+        }
+
         if let Some(index) = self.pending_delete {
             let name = self
                 .items
@@ -908,14 +1555,29 @@ impl App for ClientApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // cpui 0.1.3 has no App::update hook: start the worker on the first
         // frame with the event-loop waker, then drain completed jobs here.
-        if self.worker.is_none() {
+        let first_frame = self.worker.is_none();
+        if first_frame {
             self.worker = Some(Worker::new(ui.waker()));
+            self.poll_mounts();
+            self.start_auto_mounts();
+            self.refresh_probes();
+        } else {
+            self.poll_mounts_if_due();
+        }
+        if self.refresh_requested {
+            self.refresh_requested = false;
+            // A manual refresh dismisses errors whose status file has gone;
+            // still-live failures are reloaded from disk by poll_mounts().
+            self.failures.clear();
+            self.poll_mounts();
+            self.refresh_probes();
         }
         self.handle_events();
 
         self.menu(ui);
         match self.view {
-            View::Connect => self.connect_view(ui),
+            View::Services => self.services_view(ui),
+            View::Edit => self.edit_view(ui),
             View::Browser => self.browser_view(ui),
         }
         self.dialogs(ui);
@@ -948,5 +1610,147 @@ fn format_size(size: Option<u64>) -> String {
                 format!("{value:.1} {}", UNITS[unit])
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientApp, ServiceStatus, View};
+    use crate::config::Config;
+    use crate::mount::status::{MountState, MountStatus};
+
+    fn mount(status: MountState) -> MountStatus {
+        MountStatus {
+            profile_id: "svc_a".into(),
+            drive: "X:".into(),
+            pid: 42,
+            state: status,
+            error: if status == MountState::Failed {
+                Some("服务器返回 403".into())
+            } else {
+                None
+            },
+            heartbeat: 1_000,
+            started_at: 999,
+        }
+    }
+
+    #[test]
+    fn status_badge_follows_mount_state() {
+        assert_eq!(ServiceStatus::from_mount(None).label(Some(true)), "未挂载");
+        assert_eq!(
+            ServiceStatus::from_mount(Some(&mount(MountState::Starting))).label(None),
+            "启动中"
+        );
+        assert_eq!(
+            ServiceStatus::from_mount(Some(&mount(MountState::Mounted))).label(Some(false)),
+            "已挂载"
+        );
+        let failed = ServiceStatus::from_mount(Some(&mount(MountState::Failed)));
+        assert_eq!(failed.label(None), "挂载失败：服务器返回 403");
+    }
+
+    #[test]
+    fn unreachable_probe_overrides_unmounted_badge() {
+        let status = ServiceStatus::from_mount(None);
+        assert_eq!(status.label(Some(false)), "服务器不可达");
+        assert_eq!(status.label(None), "检测中");
+    }
+
+    #[test]
+    fn app_starts_on_empty_service_list() {
+        let app = ClientApp::new(Config::default());
+        assert_eq!(app.view, View::Services);
+        assert!(app.build_rows().is_empty());
+    }
+
+    /// Render a real frame into memory: this exercises the table, switch,
+    /// badges and row buttons without a visible window.
+    fn render_frame(app: &mut ClientApp) {
+        let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).expect("offscreen target");
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        ctx.frame(&mut target, app);
+    }
+
+    #[test]
+    fn empty_list_renders() {
+        let mut app = ClientApp::new(Config::default());
+        render_frame(&mut app);
+        assert_eq!(app.view, View::Services);
+    }
+
+    fn app_with_drives(drives: &[&str]) -> ClientApp {
+        let mut config = Config::default();
+        for (index, drive) in drives.iter().enumerate() {
+            config.profiles.push(crate::webdav::ConnectionProfile {
+                id: format!("svc_{index}"),
+                drive: (*drive).into(),
+                ..Default::default()
+            });
+        }
+        ClientApp::new(config)
+    }
+
+    #[test]
+    fn drive_conflict_checks_config_status_and_system() {
+        let mut app = app_with_drives(&["X:", "Y:"]);
+        assert_eq!(
+            app.drive_conflict("X:", Some("svc_1")),
+            Some("盘符已被其他服务配置".into())
+        );
+        assert_eq!(app.drive_conflict("Y:", Some("svc_1")), None);
+
+        let mut other = mount(MountState::Mounted);
+        other.profile_id = "svc_other".into();
+        other.drive = "Q:".into();
+        app.mount_states.insert("svc_other".into(), other);
+        assert_eq!(
+            app.drive_conflict("Q:", Some("svc_1")),
+            Some("盘符已被其他挂载占用".into())
+        );
+
+        // A service's currently mapped drive is not a conflict for itself.
+        let mut own = mount(MountState::Mounted);
+        own.profile_id = "svc_1".into();
+        own.drive = "Y:".into();
+        app.mount_states.insert("svc_1".into(), own);
+        assert_eq!(app.drive_conflict("Y:", Some("svc_1")), None);
+
+        if let Some(ch) = crate::config::system_drives().into_iter().next() {
+            assert!(app.drive_conflict(&format!("{ch}:"), None).is_some());
+        }
+        assert_eq!(app.drive_conflict("bad", None), Some("盘符无效".into()));
+    }
+
+    #[test]
+    fn auto_mount_skips_conflicting_drive() {
+        // Two services on the same drive: the conflict check must stop the
+        // auto-mount before spawning any subprocess.
+        let mut app = app_with_drives(&["X:", "X:"]);
+        app.config.profiles[0].auto_mount = true;
+        app.start_auto_mounts();
+        assert!(app.status.contains("跳过"), "status was {}", app.status);
+        assert!(app.status.contains("盘符已被其他服务配置"));
+    }
+
+    #[test]
+    fn service_table_renders() {
+        let mut config = Config {
+            profiles: vec![crate::webdav::ConnectionProfile {
+                name: "测试服务".into(),
+                url: "https://dav.example.com/".into(),
+                ..Default::default()
+            }],
+            last_profile: 0,
+        };
+        config.migrate();
+        let mut app = ClientApp::new(config);
+        // Mark the probe as in flight so the test makes no network request.
+        let ids: Vec<String> = app.config.profiles.iter().map(|p| p.id.clone()).collect();
+        app.probing.extend(ids);
+        render_frame(&mut app);
+
+        assert_eq!(app.build_rows().len(), 1);
+        assert_eq!(app.build_rows()[0].name, "测试服务");
     }
 }

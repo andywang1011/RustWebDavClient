@@ -3,10 +3,9 @@
 //! file and flushed to the server with PUT on `flush`.
 
 use std::collections::HashMap;
-use std::ffi::{OsStr, c_void};
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -108,11 +107,16 @@ fn file_info_for(item: &DavItem) -> FileInfo {
     )
 }
 
-fn set_open_name(file_info: &mut OpenFileInfo, item: &DavItem) {
-    if !item.is_dir {
-        let wide: Vec<u16> = OsStr::new(&item.name).encode_wide().collect();
-        file_info.set_normalized_name(&wide, Some(b'\\' as u16));
+/// WinFsp expects the normalized name to be the full path relative to the
+/// volume root (e.g. `\keepass\password.key`), not just the file name. Passing
+/// only `item.name` makes Windows return STATUS_OBJECT_NAME_INVALID for any
+/// file inside a subdirectory (`ERROR_INVALID_NAME` in Win32).
+fn set_open_name(file_info: &mut OpenFileInfo, file_name: &U16CStr, item: &DavItem) {
+    if item.is_dir {
+        return;
     }
+    let wide = file_name.as_slice();
+    file_info.set_normalized_name(wide, Some(b'\\' as u16));
 }
 
 #[derive(Default)]
@@ -288,7 +292,7 @@ impl FileSystemContext for DavFs {
                 .and_then(Self::spool_size)
                 .unwrap_or_else(|| item.size.unwrap_or(0)),
         );
-        set_open_name(file_info, &item);
+        set_open_name(file_info, file_name, &item);
         Ok(Handle {
             path: RwLock::new(path),
             is_dir: item.is_dir,
@@ -336,7 +340,7 @@ impl FileSystemContext for DavFs {
         };
 
         *file_info.as_mut() = file_info_with_size(&item, 0);
-        set_open_name(file_info, &item);
+        set_open_name(file_info, file_name, &item);
         Ok(Handle {
             path: RwLock::new(path),
             is_dir,
@@ -630,7 +634,13 @@ impl IoWrite for SliceWriter<'_> {
 }
 
 /// Mount the saved profile as a drive letter and block forever.
-pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<(), String> {
+/// `on_mounted` fires once WinFsp has actually started, letting the caller
+/// flip the status file from `starting` to `mounted`.
+pub fn mount(
+    profile: &ConnectionProfile,
+    drive: &str,
+    on_mounted: impl FnOnce(),
+) -> std::result::Result<(), String> {
     let _init = ::winfsp::winfsp_init_or_die();
     let client = Arc::new(DavClient::connect(profile).map_err(|e| e.to_string())?);
     client
@@ -661,6 +671,7 @@ pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<()
     FileSystemHost::<DavFs, CoarseGuard>::start(&mut host)
         .map_err(|e| format!("启动文件系统失败：{e:?}"))?;
 
+    on_mounted();
     crate::diag::log_info(&format!("WebDAV 已挂载为 {drive}；关闭进程即卸载。"));
     loop {
         std::thread::park();

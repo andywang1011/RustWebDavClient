@@ -1,0 +1,538 @@
+//! Mount status files: the mount process owns the "current state", the GUI
+//! only reads it. Truth is decided by heartbeat + PID validation, so a UI
+//! restart needs no cooperation from any old process.
+//!
+//! Each service gets one file at `%TEMP%\webdav-client-spool\mounts\<id>.json`,
+//! written atomically (temp file + rename) to avoid the GUI reading a partial
+//! JSON document. A file is considered live only when it parses, its profile
+//! is known, its heartbeat is fresh, and the recorded PID is still the same
+//! process (creation time match). Stale files are removed on scan.
+//!
+//! The public API is delivered ahead of its consumers: the mount process
+//! (phase 3) will use `MountStatus`/`Heartbeat`/`write_status`, and the service
+//! list GUI (phases 4-6) will use `scan_mounts`/`cleanup_stale`/`read_status`.
+//! Allow dead code here so each phase builds warning-free until it is wired up.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Heartbeat interval written by the mount process.
+pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// A status is stale when its heartbeat is older than three intervals.
+pub const STALE_AFTER_SECS: u64 = 15;
+/// Tolerance when comparing recorded vs. real process creation time.
+pub const PID_CREATE_TOLERANCE_SECS: u64 = 2;
+
+/// Signature of the pluggable process probe. The default implementation uses
+/// Win32 APIs; tests inject a fake so liveness checks stay deterministic.
+pub type ProcessProbe = fn(u32, u64) -> bool;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountState {
+    Starting,
+    Mounted,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountStatus {
+    pub profile_id: String,
+    pub drive: String,
+    pub pid: u32,
+    pub state: MountState,
+    pub error: Option<String>,
+    pub heartbeat: u64,
+    pub started_at: u64,
+}
+
+impl MountStatus {
+    pub fn new(profile_id: impl Into<String>, drive: impl Into<String>, pid: u32) -> Self {
+        let now = now_secs();
+        Self {
+            profile_id: profile_id.into(),
+            drive: drive.into(),
+            pid,
+            state: MountState::Starting,
+            error: None,
+            heartbeat: now,
+            started_at: process_creation_unix(pid).unwrap_or(now),
+        }
+    }
+}
+
+/// Seconds since the Unix epoch.
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn spool_dir() -> PathBuf {
+    std::env::temp_dir().join("webdav-client-spool")
+}
+
+pub fn mounts_dir() -> PathBuf {
+    spool_dir().join("mounts")
+}
+
+/// Keep status file names inside the directory and ASCII-safe.
+fn sanitize_id(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "unknown".into()
+    } else {
+        safe
+    }
+}
+
+fn status_path_at(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{}.json", sanitize_id(id)))
+}
+
+/// Atomically write a status file under `dir`.
+pub fn write_status_at(dir: &Path, status: &MountStatus) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let text = serde_json::to_vec_pretty(status)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let target = status_path_at(dir, &status.profile_id);
+    let tmp = dir.join(format!("{}.json.tmp", sanitize_id(&status.profile_id)));
+    fs::write(&tmp, &text)?;
+    fs::rename(&tmp, &target)
+}
+
+pub fn write_status(status: &MountStatus) -> io::Result<()> {
+    write_status_at(&mounts_dir(), status)
+}
+
+/// Read a status file. A missing or corrupted file yields `None`, which is how
+/// damaged JSON gets isolated from the scan.
+pub fn read_status_at(dir: &Path, id: &str) -> Option<MountStatus> {
+    let text = fs::read_to_string(status_path_at(dir, id)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn read_status(id: &str) -> Option<MountStatus> {
+    read_status_at(&mounts_dir(), id)
+}
+
+pub fn remove_status_at(dir: &Path, id: &str) -> io::Result<()> {
+    match fs::remove_file(status_path_at(dir, id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn remove_status(id: &str) -> io::Result<()> {
+    remove_status_at(&mounts_dir(), id)
+}
+
+/// True when the heartbeat is within the staleness window in either direction
+/// (a future timestamp means the system clock moved back — treat it as live).
+pub fn is_fresh(status: &MountStatus, now: u64) -> bool {
+    status.heartbeat.abs_diff(now) < STALE_AFTER_SECS
+}
+
+/// Full truth check: known profile, fresh heartbeat, live PID.
+/// `probe` returns whether `pid` is the very process created at `started_at`.
+pub fn is_valid(
+    status: &MountStatus,
+    now: u64,
+    known_ids: &HashSet<String>,
+    probe: ProcessProbe,
+) -> bool {
+    known_ids.contains(&status.profile_id)
+        && is_fresh(status, now)
+        && probe(status.pid, status.started_at)
+}
+
+/// Scan a status directory and return only live records. Invalid files are
+/// returned by path so the caller can remove them explicitly.
+pub fn collect_at(
+    dir: &Path,
+    known_ids: &HashSet<String>,
+    now: u64,
+    probe: ProcessProbe,
+) -> (Vec<MountStatus>, Vec<PathBuf>) {
+    let mut live = Vec::new();
+    let mut stale = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (live, stale);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let file_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default();
+        let parsed = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<MountStatus>(&text).ok());
+        let valid = match parsed {
+            Some(status) if status.profile_id == file_id => {
+                if status.state == MountState::Failed {
+                    // A failed mount writes its error and exits immediately,
+                    // so its PID is already gone. Keep the report until the
+                    // heartbeat expires instead of deleting it on first scan.
+                    known_ids.contains(&status.profile_id) && is_fresh(&status, now)
+                } else {
+                    is_valid(&status, now, known_ids, probe)
+                }
+            }
+            // Corrupted JSON, wrong id in file, or a non-live record: stale.
+            _ => false,
+        };
+        if valid {
+            if let Some(status) = read_status_at(dir, file_id) {
+                live.push(status);
+            }
+        } else {
+            stale.push(path);
+        }
+    }
+    (live, stale)
+}
+
+pub fn scan_mounts(known_ids: &HashSet<String>, now: u64, probe: ProcessProbe) -> Vec<MountStatus> {
+    collect_at(&mounts_dir(), known_ids, now, probe).0
+}
+
+/// Remove all stale status files and return how many were deleted.
+pub fn cleanup_stale(known_ids: &HashSet<String>, now: u64, probe: ProcessProbe) -> usize {
+    let (_, stale) = collect_at(&mounts_dir(), known_ids, now, probe);
+    let mut removed = 0;
+    for path in stale {
+        if fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Owns a mount's status file and refreshes its heartbeat on a background
+/// thread. Dropping the guard stops the thread; `finish` additionally removes
+/// the file (used on a clean unmount).
+#[allow(dead_code)]
+pub struct Heartbeat {
+    state: Arc<Mutex<MountStatus>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)]
+impl Heartbeat {
+    pub fn start(status: MountStatus) -> io::Result<Self> {
+        write_status(&status)?;
+        let state = Arc::new(Mutex::new(status));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&state);
+        let flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            loop {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(HEARTBEAT_INTERVAL);
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let snapshot = {
+                    let mut guard = shared.lock().unwrap();
+                    guard.heartbeat = now_secs();
+                    guard.clone()
+                };
+                let _ = write_status(&snapshot);
+            }
+        });
+        Ok(Self {
+            state,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn set_state(&self, state: MountState, error: Option<String>) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            guard.state = state;
+            guard.error = error;
+            guard.heartbeat = now_secs();
+            guard.clone()
+        };
+        let _ = write_status(&snapshot);
+    }
+
+    pub fn status(&self) -> MountStatus {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn finish(mut self) {
+        let id = self.state.lock().unwrap().profile_id.clone();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        let _ = remove_status(&id);
+    }
+}
+
+#[allow(dead_code)]
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Default process probe: PID must be alive and its creation time must match
+/// the recorded stamp (guards against PID reuse). Uses raw kernel32 calls so
+/// no extra `windows` crate feature — and thus no `dlltool` — is required.
+pub fn process_alive(pid: u32, started_at: u64) -> bool {
+    match process_creation_unix(pid) {
+        Some(created) => created.abs_diff(started_at) <= PID_CREATE_TOLERANCE_SECS,
+        None => false,
+    }
+}
+
+#[cfg(windows)]
+mod os {
+    use std::ffi::c_void;
+
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const STILL_ACTIVE: u32 = 259;
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub struct FileTime {
+        pub low: u32,
+        pub high: u32,
+    }
+
+    pub type Handle = *mut c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        pub fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        pub fn GetProcessTimes(
+            handle: Handle,
+            create: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        pub fn CloseHandle(handle: Handle) -> i32;
+    }
+}
+
+/// Return the process creation time as Unix seconds, if the PID is alive.
+#[cfg(windows)]
+pub fn process_creation_unix(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = os::OpenProcess(os::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut code = 0u32;
+        let running = os::GetExitCodeProcess(handle, &mut code) != 0 && code == os::STILL_ACTIVE;
+        let created = if running {
+            let mut create = os::FileTime::default();
+            let mut ignored = os::FileTime::default();
+            if os::GetProcessTimes(
+                handle,
+                &mut create,
+                &mut ignored,
+                &mut ignored,
+                &mut ignored,
+            ) != 0
+            {
+                let ticks = ((create.high as u64) << 32) | create.low as u64;
+                Some(ticks / 10_000_000)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        os::CloseHandle(handle);
+        created.map(|ticks| ticks.saturating_sub(11_644_473_600))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn process_creation_unix(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        MountState, MountStatus, collect_at, is_fresh, is_valid, now_secs, process_alive,
+        process_creation_unix, read_status_at, remove_status_at, write_status_at,
+    };
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "webdav-status-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn status(id: &str, heartbeat: u64, started_at: u64) -> MountStatus {
+        MountStatus {
+            profile_id: id.into(),
+            drive: "X:".into(),
+            pid: 4242,
+            state: MountState::Mounted,
+            error: None,
+            heartbeat,
+            started_at,
+        }
+    }
+
+    #[test]
+    fn status_file_roundtrip() {
+        let dir = temp_dir();
+        let original = status("svc_a", 1_700_000_000, 1_699_999_990);
+        write_status_at(&dir, &original).expect("write");
+        let loaded = read_status_at(&dir, "svc_a").expect("read");
+        assert_eq!(loaded, original);
+        remove_status_at(&dir, "svc_a").expect("remove");
+        assert!(read_status_at(&dir, "svc_a").is_none());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn freshness_window_boundary() {
+        let base = status("svc_a", 100, 100);
+        assert!(is_fresh(&base, 114)); // 14s old
+        assert!(!is_fresh(&base, 115)); // 15s old -> stale
+        assert!(is_fresh(&base, 99)); // future heartbeat (clock moved back)
+    }
+
+    #[test]
+    fn validity_checks_known_id_freshness_and_pid() {
+        let known: HashSet<String> = ["svc_a".to_string()].into_iter().collect();
+        let good = status("svc_a", 1_000, 900);
+        let alive = |_pid: u32, _started: u64| true;
+
+        assert!(is_valid(&good, 1_000, &known, alive));
+        assert!(!is_valid(&good, 1_000, &HashSet::new(), alive)); // unknown id
+        let expired = status("svc_a", 1_000 - 16, 900);
+        assert!(!is_valid(&expired, 1_000, &known, alive)); // stale heartbeat
+        let dead = |_pid: u32, _started: u64| false;
+        assert!(!is_valid(&good, 1_000, &known, dead)); // dead PID
+    }
+
+    #[test]
+    fn scan_isolates_corrupt_and_stale_files() {
+        let dir = temp_dir();
+        let known: HashSet<String> = ["svc_a".into(), "svc_c".into()].into_iter().collect();
+        let now = 2_000_000_000u64;
+        let alive = |_pid: u32, _started: u64| true;
+
+        write_status_at(&dir, &status("svc_a", now, now - 10)).expect("valid");
+        write_status_at(&dir, &status("svc_c", now - 60, now - 70)).expect("expired");
+        write_status_at(&dir, &status("svc_x", now, now - 10)).expect("unknown");
+        let bad = dir.join("svc_bad.json");
+        std::fs::write(&bad, "{ not json").expect("corrupt");
+
+        let (live, stale) = collect_at(&dir, &known, now, alive);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].profile_id, "svc_a");
+        assert_eq!(stale.len(), 3, "expired + unknown + corrupt are stale");
+
+        for path in stale {
+            std::fs::remove_file(path).ok();
+        }
+        assert!(read_status_at(&dir, "svc_a").is_some());
+        assert!(read_status_at(&dir, "svc_c").is_none());
+        assert!(!bad.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn failed_status_outlives_exited_pid_until_heartbeat_expires() {
+        let dir = temp_dir();
+        let known: HashSet<String> = ["svc_a".into()].into_iter().collect();
+        let now = 2_000_000_000u64;
+        let mut failed = status("svc_a", now, now - 70);
+        failed.state = MountState::Failed;
+        failed.error = Some("服务器拒绝访问".into());
+        write_status_at(&dir, &failed).expect("write failed status");
+
+        // The mount process has already exited; the error must still be visible.
+        let dead = |_pid: u32, _started: u64| false;
+        let (live, stale) = collect_at(&dir, &known, now, dead);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].state, MountState::Failed);
+        assert!(stale.is_empty());
+
+        // Once the heartbeat expires it becomes stale like any other record.
+        let (live, stale) = collect_at(&dir, &known, now + 16, dead);
+        assert!(live.is_empty());
+        assert_eq!(stale.len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mismatched_id_in_file_is_stale() {
+        let dir = temp_dir();
+        let known: HashSet<String> = ["svc_a".into()].into_iter().collect();
+        write_status_at(&dir, &status("svc_a", 100, 90)).expect("write");
+        // Rename the file so its stem no longer matches the embedded id.
+        std::fs::rename(dir.join("svc_a.json"), dir.join("svc_renamed.json")).expect("rename");
+        let (live, stale) = collect_at(&dir, &known, 100, |_: u32, _: u64| true);
+        assert!(live.is_empty());
+        assert_eq!(stale.len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_probe_detects_live_dead_and_reused() {
+        let pid = std::process::id();
+        let created = process_creation_unix(pid).expect("current process creation time");
+        assert!(process_alive(pid, created));
+        assert!(!process_alive(pid, created.saturating_sub(60)));
+        assert!(!process_alive(u32::MAX, created));
+        assert!(created <= now_secs());
+    }
+}

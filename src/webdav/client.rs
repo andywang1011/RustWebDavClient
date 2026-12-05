@@ -29,6 +29,22 @@ pub struct DavClient {
 impl DavClient {
     /// Build a client for `profile`. Does not perform I/O.
     pub fn connect(profile: &ConnectionProfile) -> Result<Self, DavError> {
+        Self::with_timeouts(profile, Duration::from_secs(120), Duration::from_secs(10))
+    }
+
+    /// Short-lived reachability check for the headless autostart supervisor.
+    /// `connect` allows 120s for large transfers; waiting two minutes on a
+    /// dead server would make the boot-time probe useless.
+    pub fn probe(profile: &ConnectionProfile, timeout: Duration) -> Result<(), DavError> {
+        let client = Self::with_timeouts(profile, timeout, timeout.min(Duration::from_secs(3)))?;
+        client.list("/", 1).map(|_| ())
+    }
+
+    fn with_timeouts(
+        profile: &ConnectionProfile,
+        timeout: Duration,
+        connect_timeout: Duration,
+    ) -> Result<Self, DavError> {
         let mut base = Url::parse(profile.url.trim())?;
         if base.scheme() != "http" && base.scheme() != "https" {
             return Err(DavError::InvalidUrl(
@@ -44,8 +60,8 @@ impl DavClient {
         base.set_fragment(None);
 
         let mut builder = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::limited(5));
         if profile.accept_invalid_certs {
             builder = builder.danger_accept_invalid_certs(true);

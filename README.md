@@ -25,19 +25,21 @@ WebDavClient/
 ├── README.md
 ├── .gitignore
 ├── assets/
-│   ├── app.ico                 # Windows 程序图标（9 个尺寸/色深图层）
-│   └── app.png                 # 同图标的 48×48 图层，用于窗口/任务栏图标
+│   ├── app.ico                 # 程序图标（6 个 PNG 图层，24～256px），由 build.rs 嵌入 exe
+│   ├── app.png                 # 窗口/任务栏图标（48×48 图层）
+│   └── tray.png                # 托盘图标资源（32×32 图层），待 UI 重构阶段接入
 └── src/
     ├── main.rs                 # 入口：主题、窗口选项、启动 App
-    ├── app.rs                  # App trait 实现：连接页、浏览器、菜单、对话框、事件处理
-    ├── config.rs               # 连接配置 JSON 持久化
+    ├── app.rs                  # App trait 实现：服务列表、配置表单、浏览器、菜单、对话框、状态轮询
+    ├── config.rs               # 服务配置 JSON 持久化（迁移、稳定 id、盘符分配）
     ├── diag.rs                 # GUI 子系统诊断：错误弹窗 + app.log
     ├── worker.rs               # 后台线程 + mpsc 任务/事件通道 + Waker 唤醒
     ├── ui/
     │   ├── mod.rs
     │   └── theme.rs            # 清爽主题：Slate 灰阶 + 单一蓝色强调色
-    ├── mount/                  # 可选网络磁盘后端（feature = "winfsp"）
-    │   ├── mod.rs              # 按 feature 分发挂载实现
+    ├── mount/                  # 网络磁盘后端（WinFsp 部分由 feature = "winfsp" 隔离）
+    │   ├── mod.rs              # run_mount 状态生命周期、spawn_mount / unmount 控制、按 feature 分发
+    │   ├── status.rs           # 状态文件读写、心跳、PID 真伪校验、stale 清理
     │   ├── winfsp.rs           # WinFsp 文件系统：目录枚举、Range GET、spool 写回
     │   └── writeback.rs        # 写回失败队列、日志与指数退避重试
     └── webdav/
@@ -51,7 +53,15 @@ WebDavClient/
 
 ## 程序图标
 
-`assets/app.ico` 取自免费图标站 [rw-designer 的 “Network Drive Windows 7.ico”](https://www.rw-designer.com/icon-detail/33182)，授权为 **Release to Public Domain**，无需署名。图案是 Windows 将共享文件夹映射为本地盘符的网络驱动器，契合本软件把 WebDAV 挂载为网络磁盘的核心功能。`assets/app.png` 是同一图标的 48×48 图层，由 cpui 在运行时设为窗口与任务栏图标。
+图标由用户提供（`favicon_multi.ico`），图案为红色地球（远程 WebDAV 服务）+ 黑色服务器机架（本地挂载），契合「多服务管理台 + 网络磁盘」的定位。三个用途共用同一图标：
+
+| 资源 | 用途 | 接入方式 |
+| --- | --- | --- |
+| `assets/app.ico` | **程序图标**（资源管理器、任务管理器） | `build.rs` 调用 SDK 的 `rc.exe` + `cvtres.exe` 生成 COFF 对象并链接进 exe，含 6 个尺寸图层（24/32/48/64/128/256px） |
+| `assets/app.png` | **任务栏 / 窗口图标** | 48×48 图层，`main.rs` 在启动时经 `Options::icon(Bitmap)` 交给 cpui |
+| `assets/tray.png` | **托盘图标**（预留） | 32×32 图层，供 UI 重构阶段接入 `Shell_NotifyIcon` |
+
+程序图标在 GNU 与 MSVC 两条工具链下都会嵌入：GNU 侧通过 self-contained 的 ld 链接 `cvtres` 产出的 COFF 对象（已实测）。若构建机未安装 Windows SDK / VS Build Tools 的资源工具，`build.rs` 会打印警告并跳过嵌入，其余功能不受影响。
 
 ## 关键实现
 
@@ -82,8 +92,9 @@ UI 提交 Job ──mpsc──> Worker 线程 ──send(Event)──> mpsc ─�
 ### 4. 界面风格
 
 - Slate 灰阶基底 + 单一蓝色强调色，圆角 8px，字号 14px。
-- 连接页为居中卡片；浏览器为“工具栏 + 筛选行 + 文件表格 + 状态栏”四层布局。
-- 文件操作提供工具栏、右键菜单两条路径；删除使用 `AlertDialog` 二次确认。
+- 启动即进入**服务列表**：表格列 = 名称 / 地址 / 自动挂载开关 / 盘符 / 状态徽章 / 操作；空列表显示添加引导。
+- 配置页为居中卡片（含认证、盘符下拉、自动挂载开关）；浏览器为“工具栏 + 筛选行 + 文件表格 + 状态栏”四层布局。
+- 文件操作提供工具栏、右键菜单两条路径；删除服务与文件均有二次确认。
 - 系统文件对话框异步选取上传/下载路径；支持直接拖放文件到窗口上传。
 
 ## 构建与运行
@@ -100,14 +111,70 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 
 程序以 **GUI 子系统**链接，直接双击或从资源管理器启动时不会出现控制台窗口。启动/挂载失败会弹出错误对话框，运行信息写入 `%TEMP%\webdav-client-spool\app.log`；`cargo test` 仍保留控制台子系统，测试输出不受影响。
 
-配置文件位于 `%APPDATA%/WebDAVClient/connections.json`。点击「连接」时会先把当前表单写回配置（新建连接会追加，已有连接会覆盖），也可点击「保存连接」只保存不连接；「连接 → 新建连接…」会清空表单并进入新增模式。其中凭据以明文保存，仅适合本机受信任环境；生产使用建议接入系统凭据管理器。
+## 多服务管理台
+
+启动后主界面是已保存的 WebDAV 服务列表，配置存「意图」（`%APPDATA%/WebDAVClient/connections.json`），状态文件存「现状」（`%TEMP%/webdav-client-spool/mounts/<id>.json`），挂载进程全权写现状，GUI 只读。
+
+| 操作 | 行为 |
+| --- | --- |
+| 添加服务 | 工具栏「添加服务」或空列表引导；填写地址/认证/名称，选择盘符，可勾选自动挂载 |
+| 配置 | 行内「配置」打开表单；盘符下拉自动过滤系统占用和其他服务已配置的盘符 |
+| 浏览 | 行内「浏览」进入文件浏览器；「服务列表」按钮或菜单可原路返回并高亮来源服务 |
+| 挂载 / 卸载 | 行内按钮。卸载通过终止挂载进程实现，WinFsp 随进程退出自动卸载；强杀不会丢写回数据（`pending.json` 会恢复） |
+| 删除 | 二次确认；若服务已挂载会先卸载再删配置 |
+| 自动挂载开关 | 行内 switch 即时写回配置。启动 GUI 时自动挂载；开机场景需配合计划任务使用 `--autostart`（见下节） |
+
+状态徽章来自状态文件（每 5 秒心跳 + PID/创建时间防复用校验）：`已挂载` / `启动中` / `挂载失败（含原因）` / `未挂载` / `服务器不可达`。GUI 每秒扫描一次，崩溃后最多 15 秒自动判定；「刷新状态」立即重扫并重新探测各服务可达性。挂载失败后进程退出，错误文本会保留在界面内存中，直到点「刷新状态」才清除。
+
+挂载前做三级盘符冲突检测：**其他服务配置 → 其他挂载状态 → 系统占用**，任一冲突则拒绝并提示。编辑已挂载服务的盘符后保存，会自动卸载旧盘符并按新盘符重挂。
+
+配置中的凭据以明文保存，仅适合本机受信任环境；生产使用建议接入系统凭据管理器。
+
+## 开机自动挂载（`--autostart`）
+
+`auto_mount` 只是「需要挂载」的意图，程序本身不会开机自启。要让系统重启后自动挂载，用**程序内置的安装命令**注册登录自启（普通权限用户即可，不需要管理员）：
+
+```powershell
+.\scripts\build-winfsp.ps1                            # 默认 Release，产物在 target\release
+.\target\release\webdav-client.exe --install-task     # 注册/覆盖
+.\target\release\webdav-client.exe --uninstall-task   # 删除
+```
+
+安装采用**双轨策略**：
+
+1. 优先用 Windows 任务计划程序 COM 接口（`ITaskService`）注册名为 `WebDAV Client AutoMount` 的「登录时」任务；触发器的 `<UserId>` 明确写为当前用户（`DOMAIN\NAME`），这是普通权限注册成功的关键——未指定用户的 LogonTrigger 表示「任何用户」，需要管理员权限；
+2. 仅当计划任务服务整体不可用时，才降级写入当前用户的 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 启动项。本机拦截 `schtasks.exe` 不影响此路径，因为程序不再启动子进程。
+
+两条路都指向**当前运行的 exe** + `--autostart`（重建或移动程序后重跑一次即可同步路径），都**不需要设置延迟**——编排进程自己会等网络就绪。弹窗会明确告知实际用了哪种方式；`--uninstall-task` 会同时清理两处。构建脚本默认 Release，与上面示例一致；需要快速调试时可用 `-DebugBuild`，此时启动项会指向当时运行的 `target\debug` 中的 exe。无论哪种配置，DLL 都需与 exe 同目录。
+
+> 本机实测：早期 COM 注册返回 `0x80070005` 并降级到 Run 项，根因是 LogonTrigger 未指定 `<UserId>`（等于「任何用户」）。补上当前用户限定后，`--install-task` 直接通过 COM 创建/覆盖计划任务，Run 项保持为空；`--uninstall-task` 能删除，重复安装仍为 `Ready`。普通权限下可在「任务计划程序库」看到 `WebDAV Client AutoMount`。
+
+`--autostart` 启动一个无窗口进程：不弹窗、不进 GUI，只写 `%TEMP%\webdav-client-spool\autostart.log`（JSONL，每行含 `ts/event/id/attempt/pid/message`）。流程：
+
+| 阶段 | 行为 |
+| --- | --- |
+| 单实例 | `Local\WebDavClient-AutoStart` 命名 Mutex，重复启动立即退出 |
+| 筛选 | 只处理 `auto_mount=true` 的服务，空列表直接退出 |
+| 网络探测 | 每服务独立线程，6 秒短超时的 WebDAV PROPFIND 握手（不是单纯 TCP 通） |
+| 退避重试 | 5→10→20→40→60s 封顶，总预算 10 分钟 |
+| 幂等 | 已有 live 的 `mounted`/`starting` 状态则跳过，不重复挂载 |
+| 盘符冲突 | 复用 GUI 的三级检测：其他服务配置 → 其他挂载 → 系统占用 |
+| 拉起确认 | 复用 `spawn_mount`，轮询状态文件最多 30 秒确认 `mounted` |
+
+编排进程处理完所有服务即退出（退出码恒为 0）；失败信息写入日志与状态文件，由 GUI 展示。
+
+> 注意：`DavClient::connect()` 的 HTTP 超时是 120 秒，不适合开机探测；`--autostart` 走 `DavClient::probe()` 的短超时入口。
 
 ## 验证记录（2026-12-05）
 
-- 默认构建：`cargo fmt --check` 通过；`cargo clippy --all-targets` 0 警告；`cargo test` 6/6 通过；`cargo build --release` 生成约 7.8 MB 可执行文件。
-- WinFsp 构建：`scripts/build-winfsp.ps1 --release` 通过；`cargo clippy --features winfsp --all-targets` 0 警告；`cargo test --features winfsp` 9/9 通过。
-- 冒烟测试：GUI 持续运行 6 秒无崩溃；`--mount Z:` 在无已保存连接时弹窗报错并退出；exe 的 PE 子系统为 GUI（2），启动无控制台窗口。
+- 默认构建：`cargo fmt --check` 通过；`cargo clippy --all-targets -D warnings` 0 警告；`cargo test` **44/44** 通过（含 2 个 cpui 离屏渲染测试）。
+- WinFsp 构建：`scripts/build-winfsp.ps1 test`（默认 Release）**47/47** 通过；clippy 0 警告；默认 `build` 产出的 release exe 与 DLL 复制通过。
+- 自动挂载验证：不可达地址实测退避 5s→10s→20s，第二个实例被单实例保护拒绝（日志 `skip`）；真实服务实测 `probe_ok → spawned → mounted → finish`，状态文件 `state=mounted`，Y: 盘可访问。
+- UI 状态验证：服务列表、空列表引导、配置表单、状态徽章均有离屏渲染测试覆盖；三级盘符冲突检测与失败状态保留有单测覆盖。
+- 冒烟测试：GUI 持续运行无崩溃；`--mount Z:` 在无已保存连接时弹窗报错并退出；exe 的 PE 子系统为 GUI（2），启动无控制台窗口。
 - 写回可靠性：X 盘实测创建/写入/回读/重命名/删除成功；失败后 spool 保留并进入重试队列，日志与弹窗上报路径已接通。
+- 启动注册：修复 LogonTrigger 用户限定后，普通权限 `--install-task` 通过 COM 创建 `WebDAV Client AutoMount`（State=Ready，Run 项为空），`--uninstall-task` 可删除并重建。
+- 自动挂载确认：确认阶段校验状态文件的 `pid` 必须等于本次 `spawn_mount` 返回的 PID，且心跳新鲜；`mounted` 还要求进程存活，`failed` 允许进程已退出。实机复测 `spawned` / `mounted` / 状态文件 / 进程 PID 四者一致。
 
 ## 可选：映射为网络磁盘（实验性）
 
@@ -115,11 +182,28 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 
 ```powershell
 # 前置：WinFsp 驱动 + VS Build Tools（C++ 构建工具 + Windows 11 SDK）
-.\scripts\build-winfsp.ps1 --release
-.\target\release\webdav-client.exe --mount X:
+.\scripts\build-winfsp.ps1                                              # 默认 Release，产物在 target\release
+# .\scripts\build-winfsp.ps1 -DebugBuild                      # 调试构建（target\debug）
+.\target\release\webdav-client.exe --mount X:                          # 最后保存的连接
+.\target\release\webdav-client.exe --mount X: --profile svc_a1b2c3     # 按服务 id 精确挂载
 ```
 
-`--mount X:` 使用图形界面里最后保存的连接；盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。
+`--mount X:` 使用图形界面里最后保存的连接；加 `--profile <id>` 则按服务 id 精确选择（`id` 可在 `%APPDATA%\WebDAVClient\connections.json` 查看）。盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。
+
+**挂载状态文件**：挂载进程会在 `%TEMP%\webdav-client-spool\mounts\<id>.json` 写出状态并每 5 秒刷新心跳，状态为 `starting → mounted`，失败则写 `failed` 与错误原因：
+
+```json
+{ "profile_id": "svc_a1b2c3", "drive": "X:", "pid": 12345, "state": "mounted",
+  "error": null, "heartbeat": 1796448708, "started_at": 1796448700 }
+```
+
+文件系统启动成功后状态才转为 `mounted`；进程退出后心跳停止并残留文件，GUI 扫描以「心跳过期 > 15s + PID 不存活 + 创建时间不符」判定为 stale 并清理。可用 `scripts/test-mount-status.ps1` 复现完整的状态与心跳验证：
+
+```powershell
+.\scripts\test-mount-status.ps1 -Drive X: -HeartbeatSeconds 8
+```
+
+阶段 7 实机复测通过：`state=mounted`、状态 PID 与进程一致、心跳 8 秒内前进 5 秒、强杀进程后等待 16 秒心跳不再变化（stale 判定成立）。
 
 当前支持：目录浏览（PROPFIND Depth:1 + 元数据缓存）、文件读取（Range GET）、新建文件/文件夹、写入并 PUT 写回、删除、重命名、缓存失效。写入采用本地 spool（`%TEMP%\webdav-client-spool`），关闭句柄时上传；这样能兼容 Windows 应用常见的「打开 → 写入 → 关闭 → 改名覆盖」流程。
 

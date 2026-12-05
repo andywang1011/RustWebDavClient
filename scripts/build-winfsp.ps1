@@ -6,11 +6,14 @@ Build the WinFsp-enabled WebDAV client with the Visual Studio MSVC toolchain.
 winfsp-rs requires the MSVC or gnu-llvm ABI. This script sets up the minimal
 MSVC environment (PATH / INCLUDE / LIB) for rustc so it can find link.exe,
 kernel32.lib and the Windows SDK headers. It does not change the global rustup
-default toolchain.
+default toolchain. The default profile is Release so the exe, DLL output path
+and auto-start examples all point at target\release; pass -DebugBuild for a
+faster development build.
 #>
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$CargoArgs = @()
+    [string[]]$CargoArgs = @(),
+    [switch]$DebugBuild
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,14 +78,33 @@ if ($libclangDll) {
 }
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$profileDir = if ($CargoArgs -contains '--release') { 'release' } else { 'debug' }
+# Accept `build` (default), `test` or `clippy` as the first argument so the
+# whole verification loop uses the same MSVC environment.
+$command = 'build'
+$rest = @($CargoArgs)
+if ($CargoArgs.Count -gt 0 -and @('build', 'test', 'clippy') -contains $CargoArgs[0]) {
+    $command = $CargoArgs[0]
+    if ($CargoArgs.Count -gt 1) {
+        $rest = @($CargoArgs[1..($CargoArgs.Count - 1)])
+    } else {
+        $rest = @()
+    }
+}
+# Keep the Cargo profile, DLL output path and README examples on the same
+# profile. Explicit `--release` in the passthrough args wins; otherwise the
+# -DebugBuild switch decides (default Release).
+$explicitRelease = $rest -contains '--release'
+$profileDir = if ($explicitRelease -or -not $DebugBuild) { 'release' } else { 'debug' }
+if ($profileDir -eq 'release' -and -not $explicitRelease) {
+    $rest += '--release'
+}
 $env:WINFSP_DLL_OUTPUT_PATH = Join-Path $projectRoot "target\$profileDir"
 
 Push-Location $projectRoot
 try {
     $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
     $ErrorActionPreference = 'Continue'
-    & $cargoExe build --features winfsp @CargoArgs
+    & $cargoExe $command --features winfsp @rest
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

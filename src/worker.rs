@@ -16,6 +16,11 @@ use crate::webdav::{ConnectionProfile, DavClient, DavItem};
 /// A single unit of remote work.
 pub enum Job {
     Connect(ConnectionProfile),
+    /// Lightweight reachability check for one service in the list view.
+    Probe {
+        id: String,
+        profile: ConnectionProfile,
+    },
     List {
         client: Arc<DavClient>,
         path: String,
@@ -52,6 +57,10 @@ pub enum Event {
     Connected {
         result: Result<Arc<DavClient>, String>,
         listing: Option<Result<Vec<DavItem>, String>>,
+    },
+    Probed {
+        id: String,
+        reachable: bool,
     },
     Listed(Result<Vec<DavItem>, String>),
     Downloaded {
@@ -138,6 +147,14 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
                     listing: None,
                 }),
             }
+        }
+        Job::Probe { id, profile } => {
+            // Same handshake as Connect, but no client/listing is kept: the
+            // service list only needs a yes/no answer.
+            let reachable = DavClient::connect(&profile)
+                .and_then(|client| client.list("/", 1).map(|_| ()))
+                .is_ok();
+            Some(Event::Probed { id, reachable })
         }
         Job::List { client, path } => {
             let result = client.list(&path, 1).map_err(|e| e.to_string());

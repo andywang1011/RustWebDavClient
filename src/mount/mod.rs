@@ -1,21 +1,129 @@
 //! Optional network-drive backends. The WinFsp implementation is feature-gated
 //! because it needs a kernel driver, a native SDK and GPL-3.0 licensed crates.
 
+//! Shared mount status files (used by both the GUI scanner and the mount
+//! process). Not feature-gated: the GUI reads status in every build.
+pub mod status;
+
+/// Headless `--autostart` supervisor: waits for network readiness before
+/// spawning the ordinary mount subprocesses.
+pub mod autostart;
+
 #[cfg(feature = "winfsp")]
 pub(crate) mod writeback;
 
 #[cfg(feature = "winfsp")]
 pub mod winfsp;
 
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use crate::webdav::ConnectionProfile;
 
-/// Mount `profile` as a drive letter and block until the process exits.
+use self::status::{Heartbeat, MountState, MountStatus, remove_status};
+
+/// Start a detached, console-free mount subprocess for one service.
+/// The child writes its own status file and heartbeat; the GUI only reads it.
+pub fn spawn_mount(profile_id: &str, drive: &str) -> Result<u32, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件：{e}"))?;
+    let mut command = Command::new(exe);
+    command.args(["--mount", drive, "--profile", profile_id]);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: the GUI binary has no console, but be explicit so
+        // a subclass or a future CLI build cannot pop one up here.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("启动挂载进程失败：{e}"))?;
+    Ok(child.id())
+}
+
+/// Terminate a mount process and remove its status file immediately, so the
+/// UI does not wait for the heartbeat window to notice the unmount.
+pub fn unmount(profile_id: &str, pid: u32) -> Result<(), String> {
+    terminate_process(pid)?;
+    remove_status(profile_id).map_err(|e| format!("清理挂载状态失败：{e}"))
+}
+
+#[cfg(windows)]
+fn terminate_process(pid: u32) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    const PROCESS_TERMINATE: u32 = 0x0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if handle.is_null() {
+            return Err(format!("找不到挂载进程 {pid}（可能已退出）"));
+        }
+        let terminated = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        if !terminated {
+            return Err(format!("终止挂载进程 {pid} 失败"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn terminate_process(_pid: u32) -> Result<(), String> {
+    Err("卸载网络磁盘仅支持 Windows".into())
+}
+
+/// Mount `profile` as `drive` for a specific service and own its status file
+/// for the lifetime of this process.
+///
+/// State transitions: `starting` (written here) → `mounted` (once the backend
+/// confirms the filesystem started) or `failed`. On failure the file is left
+/// on disk with the error so the GUI can report it; a stale heartbeat makes
+/// the scanner drop it later. A normal unmount is initiated by the GUI, which
+/// terminates this process and removes the file itself.
+pub fn run_mount(profile_id: &str, profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
+    let started = MountStatus::new(profile_id, drive, std::process::id());
+    let heartbeat = Heartbeat::start(started).map_err(|e| format!("写入挂载状态失败：{e}"))?;
+
+    let result = mount_backend(profile, drive, || {
+        heartbeat.set_state(MountState::Mounted, None)
+    });
+    if let Err(error) = &result {
+        heartbeat.set_state(MountState::Failed, Some(error.clone()));
+    }
+    result
+}
+
 #[cfg(feature = "winfsp")]
-pub fn mount(profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
-    winfsp::mount(profile, drive)
+fn mount_backend(
+    profile: &ConnectionProfile,
+    drive: &str,
+    on_mounted: impl FnOnce(),
+) -> Result<(), String> {
+    winfsp::mount(profile, drive, on_mounted)
 }
 
 #[cfg(not(feature = "winfsp"))]
-pub fn mount(_profile: &ConnectionProfile, _drive: &str) -> Result<(), String> {
+fn mount_backend(
+    _profile: &ConnectionProfile,
+    _drive: &str,
+    _on_mounted: impl FnOnce(),
+) -> Result<(), String> {
     Err("此构建未启用 WinFsp 后端。请使用 `cargo run --release --features winfsp -- --mount X:` 重新构建。".into())
+}
+
+/// Mount without owning a status file. Kept as a thin public entry point;
+/// the binary uses `run_mount`.
+#[allow(dead_code)]
+pub fn mount(profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
+    mount_backend(profile, drive, || {})
 }

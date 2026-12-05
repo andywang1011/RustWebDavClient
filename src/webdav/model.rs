@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 /// Authentication scheme used for a connection.
@@ -20,6 +23,9 @@ impl AuthKind {
 /// Persisted connection settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionProfile {
+    /// Stable identifier used to address one service across GUI restarts.
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub url: String,
     pub username: String,
@@ -27,7 +33,15 @@ pub struct ConnectionProfile {
     pub token: String,
     pub auth: AuthKind,
     pub accept_invalid_certs: bool,
+    /// Mount this service as a drive when the GUI starts.
+    #[serde(default)]
+    pub auto_mount: bool,
+    /// Preferred drive letter, e.g. `X:`. Empty means "choose automatically".
+    #[serde(default)]
+    pub drive: String,
 }
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl ConnectionProfile {
     pub fn display_name(&self) -> &str {
@@ -36,6 +50,17 @@ impl ConnectionProfile {
         } else {
             &self.name
         }
+    }
+
+    /// Generate a stable id: `svc_` plus 16 hex digits derived from the
+    /// current time and a process-local counter.
+    pub fn new_id() -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("svc_{now:08x}{seq:08x}")
     }
 }
 
