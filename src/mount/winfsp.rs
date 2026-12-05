@@ -22,6 +22,7 @@ use windows::Win32::Foundation::{
     STATUS_IO_DEVICE_ERROR, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 
+use crate::mount::writeback::{ItemCache, WritebackManager};
 use crate::webdav::{
     ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent,
 };
@@ -136,16 +137,23 @@ impl Handle {
 
 struct DavFs {
     client: Arc<DavClient>,
-    cache: RwLock<HashMap<String, Vec<DavItem>>>,
+    cache: ItemCache,
     spool_dir: PathBuf,
+    writebacks: Arc<WritebackManager>,
 }
 
 impl DavFs {
-    fn new(client: Arc<DavClient>, spool_dir: PathBuf) -> Self {
+    fn new(
+        client: Arc<DavClient>,
+        spool_dir: PathBuf,
+        cache: ItemCache,
+        writebacks: Arc<WritebackManager>,
+    ) -> Self {
         Self {
             client,
-            cache: RwLock::new(HashMap::new()),
+            cache,
             spool_dir,
+            writebacks,
         }
     }
 
@@ -174,12 +182,7 @@ impl DavFs {
     }
 
     fn invalidate(&self, path: &str) {
-        let mut cache = self.cache.write().unwrap();
-        cache.remove(path);
-        if let Some(directory) = parent(path) {
-            cache.remove(&directory);
-        }
-        cache.remove("/");
+        self.writebacks.invalidate_cache(path);
     }
 
     fn spool_path(&self, path: &str) -> PathBuf {
@@ -220,10 +223,10 @@ impl DavFs {
         })
     }
 
-    fn commit_spool(&self, path: &str, spool: &Path) -> Result<()> {
-        self.client
-            .upload(path, spool, |_, _| {})
-            .map_err(map_dav_error)
+    /// Submit through the retry manager: a failed PUT keeps the spool and is
+    /// persisted for background retry, so no written bytes are discarded.
+    fn commit_spool(&self, path: &str, spool: &Path) -> std::result::Result<(), DavError> {
+        self.writebacks.submit(path, spool)
     }
 
     fn info_for_handle(&self, handle: &Handle) -> Result<FileInfo> {
@@ -353,22 +356,18 @@ impl FileSystemContext for DavFs {
         };
         // WinFsp does not guarantee a flush before close; upload here as a
         // fallback so "open -> write -> close" works like a normal file.
-        if !delete
-            && dirty
-            && let Some(spool) = &spool
-        {
-            if let Err(error) = self.commit_spool(&path, spool) {
-                eprintln!("写回 {path} 失败：{error:?}");
-            } else {
-                self.invalidate(&path);
-            }
-        }
+        // On failure the spool is deliberately kept by the retry manager.
         if delete {
             let _ = self.client.delete(&path);
             self.invalidate(&path);
-        }
-        if let Some(spool) = spool {
-            let _ = std::fs::remove_file(spool);
+            if let Some(spool) = &spool {
+                self.writebacks.cancel(spool);
+            }
+        } else if dirty && let Some(spool) = &spool {
+            match self.commit_spool(&path, spool) {
+                Ok(()) => self.invalidate(&path),
+                Err(error) => self.writebacks.notify_failure(&path, &error),
+            }
         }
     }
 
@@ -381,7 +380,9 @@ impl FileSystemContext for DavFs {
             (context.path(), state.spool.clone(), state.dirty)
         };
         if let (Some(spool), true) = (spool, dirty) {
-            self.commit_spool(&path, &spool)?;
+            // The NTSTATUS returned here is the application-visible error
+            // report; the retry manager also logs and queues the failure.
+            self.commit_spool(&path, &spool).map_err(map_dav_error)?;
             context.state.lock().unwrap().dirty = false;
             self.invalidate(&path);
         }
@@ -639,6 +640,13 @@ pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<()
     let spool_dir = std::env::temp_dir().join("webdav-client-spool");
     std::fs::create_dir_all(&spool_dir).map_err(|e| format!("无法创建写入缓存目录：{e}"))?;
 
+    let cache: ItemCache = Arc::new(RwLock::new(HashMap::new()));
+    let writebacks = Arc::new(
+        WritebackManager::new(client.clone(), spool_dir.clone(), cache.clone())
+            .map_err(|e| format!("初始化写回重试队列失败：{e}"))?,
+    );
+    writebacks.clone().start();
+
     let mut params = VolumeParams::new();
     params
         .filesystem_name("WebDAV")
@@ -646,14 +654,14 @@ pub fn mount(profile: &ConnectionProfile, drive: &str) -> std::result::Result<()
         .dir_info_timeout(1000);
 
     let mut host: FileSystemHost<DavFs, CoarseGuard> =
-        FileSystemHost::new(params, DavFs::new(client, spool_dir))
+        FileSystemHost::new(params, DavFs::new(client, spool_dir, cache, writebacks))
             .map_err(|e| format!("创建文件系统失败：{e:?}"))?;
     host.mount(drive.to_owned())
         .map_err(|e| format!("挂载 {drive} 失败：{e:?}"))?;
     FileSystemHost::<DavFs, CoarseGuard>::start(&mut host)
         .map_err(|e| format!("启动文件系统失败：{e:?}"))?;
 
-    eprintln!("WebDAV 已挂载为 {drive}；按 Ctrl+C 或关闭进程即卸载。");
+    crate::diag::log_info(&format!("WebDAV 已挂载为 {drive}；关闭进程即卸载。"));
     loop {
         std::thread::park();
     }

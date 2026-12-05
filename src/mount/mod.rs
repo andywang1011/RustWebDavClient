@@ -2,6 +2,9 @@
 //! because it needs a kernel driver, a native SDK and GPL-3.0 licensed crates.
 
 #[cfg(feature = "winfsp")]
+pub(crate) mod writeback;
+
+#[cfg(feature = "winfsp")]
 pub mod winfsp;
 
 use crate::webdav::ConnectionProfile;
