@@ -106,6 +106,8 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 
 `--mount X:` 使用图形界面里最后保存的连接；盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。当前后端支持目录浏览与文件读取（PROPFIND + Range GET），写入、删除、重命名、缓存失效尚未实现。
 
+构建脚本会把 `winfsp-x64.dll` 复制到可执行文件同目录（运行时依赖它）。若要把 exe 复制到别处运行，必须连同该 DLL 一起复制。
+
 前置条件：
 
 1. 安装 WinFsp（Core 组件即可，安装驱动需管理员）。

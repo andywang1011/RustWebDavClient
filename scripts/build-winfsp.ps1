@@ -57,6 +57,9 @@ if (Test-Path (Join-Path $libclangDir 'libclang.dll')) {
 }
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$profileDir = if ($CargoArgs -contains '--release') { 'release' } else { 'debug' }
+$env:WINFSP_DLL_OUTPUT_PATH = Join-Path $projectRoot "target\$profileDir"
+
 Push-Location $projectRoot
 try {
     $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
