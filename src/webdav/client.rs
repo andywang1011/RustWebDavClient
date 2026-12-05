@@ -121,6 +121,57 @@ impl DavClient {
         Ok(())
     }
 
+    /// Download a byte range into an arbitrary writer. Used by filesystem
+    /// backends that must serve `read(offset, len)` without a temp file.
+    #[cfg_attr(not(feature = "winfsp"), allow(dead_code))]
+    pub fn download_range_to<W>(
+        &self,
+        remote: &str,
+        offset: u64,
+        len: u64,
+        writer: &mut W,
+    ) -> Result<usize, DavError>
+    where
+        W: Write,
+    {
+        if len == 0 {
+            return Ok(0);
+        }
+        let url = self.url(remote)?;
+        let end = offset.saturating_add(len).saturating_sub(1);
+        let response = self
+            .auth(
+                self.http
+                    .get(url)
+                    .header("Range", format!("bytes={offset}-{end}")),
+            )
+            .send()?;
+        let status = response.status().as_u16();
+        if status != 206 && !response.status().is_success() {
+            check_status(&response, "GET range")?;
+        }
+        let mut reader = response;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut written = 0usize;
+        let mut skip = if status == 200 {
+            offset as usize
+        } else {
+            0usize
+        };
+        while written < len as usize {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let start = skip.min(read);
+            skip -= start;
+            let take = (read - start).min(len as usize - written);
+            writer.write_all(&buffer[start..start + take])?;
+            written += take;
+        }
+        Ok(written)
+    }
+
     /// Upload a local file with `PUT`. Files above 32 MiB are streamed to keep
     /// memory use bounded; smaller files report byte-accurate progress.
     pub fn upload<F>(&self, remote: &str, local: &Path, mut progress: F) -> Result<(), DavError>

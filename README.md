@@ -88,12 +88,31 @@ Windows 上若使用 MSVC 工具链，需先安装 Visual Studio Build Tools 的
 
 配置文件位于 `%APPDATA%/WebDAVClient/connections.json`。点击「连接」时会先把当前表单写回配置（新建连接会追加，已有连接会覆盖），也可点击「保存连接」只保存不连接；「连接 → 新建连接…」会清空表单并进入新增模式。其中凭据以明文保存，仅适合本机受信任环境；生产使用建议接入系统凭据管理器。
 
-## 验证记录（2026-12-04）
+## 验证记录（2026-12-05）
 
-- `cargo check`：通过，0 错误。
-- `cargo clippy --all-targets`：通过，0 警告。
-- `cargo test`：3 个路径处理单元测试全部通过。
-- `cargo build --release`：生成 `target/release/webdav-client.exe`（约 7.8 MB）。
+- 默认构建：`cargo fmt --check` 通过；`cargo clippy --all-targets` 0 警告；`cargo test` 5/5 通过；`cargo build --release` 生成约 7.8 MB 可执行文件。
+- WinFsp 构建：`scripts/build-winfsp.ps1 --release` 通过；`cargo clippy --features winfsp --all-targets` 0 警告。
+- 冒烟测试：GUI 持续运行 6 秒无崩溃；`--mount Z:` 在无已保存连接时正确报错退出。
+
+## 可选：映射为网络磁盘（实验性）
+
+代码已加入 WinFsp 只读后端，使用 Cargo feature 隔离，默认构建不受影响：
+
+```powershell
+# 前置：WinFsp 驱动 + VS Build Tools（C++ 构建工具 + Windows 11 SDK）
+.\scripts\build-winfsp.ps1 --release
+.\target\release\webdav-client.exe --mount X:
+```
+
+`--mount X:` 使用图形界面里最后保存的连接；盘符由 WinFsp 在当前用户会话中创建，进程结束即卸载。当前后端支持目录浏览与文件读取（PROPFIND + Range GET），写入、删除、重命名、缓存失效尚未实现。
+
+前置条件：
+
+1. 安装 WinFsp（Core 组件即可，安装驱动需管理员）。
+2. 安装 VS Build Tools 的「C++ 构建工具」**和 Windows 11 SDK**；缺 SDK 时 `link.exe` 会报找不到 `kernel32.lib`。`winfsp-sys` 的构建脚本只支持 `msvc` 与 `gnu-llvm`，不支持 gnu-gcc。
+3. `winfsp-sys` 依赖 `bindgen`，构建期需要 `libclang.dll`。可从 PyPI 的 `libclang` wheel 中取出 `clang/native/libclang.dll`，放到 `%LOCALAPPDATA%\WebDavClient\libclang\libclang.dll`；脚本会自动设置 `LIBCLANG_PATH`。
+4. 构建脚本直接设置 MSVC 的 `PATH` / `INCLUDE` / `LIB`，**不需要**把 rustup 默认工具链切到 MSVC，也不依赖 VS DevShell；默认构建仍使用 GNU 工具链。`winfsp-sys` 使用 crate 内置的 WinFsp 头文件与导入库，无需安装 WinFsp SDK。
+5. 启用该 feature 后，二进制依赖 GPL-3.0 的 `winfsp-rs` 与 WinFsp，授权义务与默认 MIT 构建不同；闭源分发需评估商业授权。
 
 ## 已知限制
 
