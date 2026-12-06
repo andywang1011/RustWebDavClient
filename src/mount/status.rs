@@ -2,7 +2,7 @@
 //! only reads it. Truth is decided by heartbeat + PID validation, so a UI
 //! restart needs no cooperation from any old process.
 //!
-//! Each service gets one file at `%TEMP%\webdav-client-spool\mounts\<id>.json`,
+//! Each service gets one file at `%TEMP%\RustWebDavClient-spool\mounts\<id>.json`,
 //! written atomically (temp file + rename) to avoid the GUI reading a partial
 //! JSON document. A file is considered live only when it parses, its profile
 //! is known, its heartbeat is fresh, and the recorded PID is still the same
@@ -24,6 +24,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::webdav::ErrorCategory;
 
 /// Heartbeat interval written by the mount process.
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -51,6 +53,11 @@ pub struct MountStatus {
     pub pid: u32,
     pub state: MountState,
     pub error: Option<String>,
+    /// Structured failure reason, so callers never need to parse a localised
+    /// message to decide whether credentials were rejected. `None` in older
+    /// status files written before this field existed.
+    #[serde(default)]
+    pub category: Option<ErrorCategory>,
     pub heartbeat: u64,
     pub started_at: u64,
 }
@@ -64,6 +71,7 @@ impl MountStatus {
             pid,
             state: MountState::Starting,
             error: None,
+            category: None,
             heartbeat: now,
             started_at: process_creation_unix(pid).unwrap_or(now),
         }
@@ -79,7 +87,7 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn spool_dir() -> PathBuf {
-    std::env::temp_dir().join("webdav-client-spool")
+    std::env::temp_dir().join("RustWebDavClient-spool")
 }
 
 pub fn mounts_dir() -> PathBuf {
@@ -390,6 +398,21 @@ impl Heartbeat {
         let _ = write_status(&snapshot);
     }
 
+    /// Publish a failure together with its structured category. Keeping the
+    /// category out of the message text means i18n can never break the
+    /// "never retry a 401/403" rule.
+    pub fn set_failed(&self, error: String, category: ErrorCategory) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            guard.state = MountState::Failed;
+            guard.error = Some(error);
+            guard.category = Some(category);
+            guard.heartbeat = now_secs();
+            guard.clone()
+        };
+        let _ = write_status(&snapshot);
+    }
+
     pub fn status(&self) -> MountStatus {
         self.state.lock().unwrap().clone()
     }
@@ -529,6 +552,7 @@ mod tests {
             pid: 4242,
             state: MountState::Mounted,
             error: None,
+            category: None,
             heartbeat,
             started_at,
         }

@@ -24,6 +24,11 @@ pub struct Config {
     /// switch's state so startup never touches the system or creates tasks.
     #[serde(default)]
     pub autostart_enabled: bool,
+    /// The user explicitly declined the WinFsp installation prompt. Suppress
+    /// further prompts until they ask for it from the toolbar; mounting stays
+    /// disabled because the driver is still absent.
+    #[serde(default)]
+    pub winfsp_install_declined: bool,
 }
 
 impl Config {
@@ -194,18 +199,22 @@ pub(crate) fn system_drives() -> HashSet<char> {
 /// Active configuration lives beside the executable so a portable install
 /// carries its settings with it.
 fn config_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("webdav-client.exe"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("RustWebDavClient.exe"));
     exe.parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(FILE_NAME)
 }
 
-/// Where versions before the exe-relative layout stored their settings.
-fn legacy_path() -> PathBuf {
+/// Where versions before the exe-relative layout stored their settings. The
+/// old directory name is retained only to migrate existing installations.
+fn legacy_paths() -> Vec<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("WebDAVClient").join(FILE_NAME)
+    ["RustWebDavClient", "WebDAVClient"]
+        .iter()
+        .map(|dir| base.join(dir).join(FILE_NAME))
+        .collect()
 }
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
@@ -257,10 +266,15 @@ pub fn load() -> Config {
     let path = config_path();
     let (text, from_legacy) = match std::fs::read_to_string(&path) {
         Ok(text) => (text, false),
-        Err(_) => match std::fs::read_to_string(legacy_path()) {
-            Ok(text) => (text, true),
-            Err(_) => return Config::default(),
-        },
+        Err(_) => {
+            match legacy_paths()
+                .into_iter()
+                .find_map(|path| std::fs::read_to_string(path).ok())
+            {
+                Some(text) => (text, true),
+                None => return Config::default(),
+            }
+        }
     };
     // PowerShell writes UTF-8 with a BOM; serde_json rejects the leading
     // U+FEFF, so strip it before parsing rather than silently losing settings.
@@ -577,6 +591,20 @@ mod tests {
         let legacy = r#"{"profiles":[],"last_profile":0}"#;
         let config: Config = serde_json::from_str(legacy).expect("legacy config");
         assert!(!config.autostart_enabled);
+    }
+
+    #[test]
+    fn winfsp_decline_defaults_to_false_and_round_trips() {
+        let legacy = Config::default();
+        assert!(!legacy.winfsp_install_declined);
+
+        let declined = Config {
+            winfsp_install_declined: true,
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&declined).expect("serialize");
+        let restored: Config = serde_json::from_str(&text).expect("deserialize");
+        assert!(restored.winfsp_install_declined);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! WebDAV Client — a desktop WebDAV client built with Rust and cpui.
+//! RustWebDavClient — a desktop WebDAV client built with Rust and cpui.
 //!
 //! It browses collections with PROPFIND, transfers files with streaming
 //! GET/PUT, and exposes the common WebDAV verbs (MKCOL / DELETE / COPY / MOVE).
@@ -12,6 +12,7 @@ mod app;
 mod config;
 mod crypto;
 mod diag;
+mod i18n;
 mod logging;
 mod message_window;
 mod mount;
@@ -20,11 +21,15 @@ mod ui;
 mod webdav;
 mod worker;
 
-use cpui::{Appearance, Bitmap, Options};
+use cpui::{Appearance, Bitmap, Options, t};
 
 use crate::app::ClientApp;
+use crate::webdav::ErrorCategory;
 
 fn main() {
+    // Every user-facing string comes from the Fluent catalog. Install it
+    // before any code path (including `--notify`) renders a message.
+    i18n::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A standalone cpui window used by headless/GUI-less paths to show a
     // message without a Win32 MessageBox. Highest priority: it is internal
@@ -33,9 +38,15 @@ fn main() {
         if let Err(error) = message_window::run(&title, &message, kind) {
             // The window itself failed; falling back to a native box would
             // defeat the point, so keep the diagnostic in the unified log.
-            diag::log_info(&format!(
-                "ERROR [消息窗口] 无法显示：{error}；标题={title}；内容={message}"
-            ));
+            diag::log_info(
+                &t!(
+                    "log-notify-failed",
+                    error = error.to_string(),
+                    title = &title,
+                    message = &message
+                )
+                .to_string(),
+            );
         }
         return;
     }
@@ -43,15 +54,15 @@ fn main() {
     // report via a cpui message window because the binary has no console.
     if args.iter().any(|arg| arg == "--install-task") {
         match task::install() {
-            Ok(message) => diag::show_info("WebDAV Client", &message),
-            Err(error) => diag::show_error("WebDAV Client", &error),
+            Ok(message) => diag::show_info("RustWebDavClient", &message),
+            Err(error) => diag::show_error("RustWebDavClient", &error),
         }
         return;
     }
     if args.iter().any(|arg| arg == "--uninstall-task") {
         match task::uninstall() {
-            Ok(message) => diag::show_info("WebDAV Client", &message),
-            Err(error) => diag::show_error("WebDAV Client", &error),
+            Ok(message) => diag::show_info("RustWebDavClient", &message),
+            Err(error) => diag::show_error("RustWebDavClient", &error),
         }
         return;
     }
@@ -77,38 +88,48 @@ fn main() {
         };
         let Some((profile_id, profile)) = resolved else {
             let message = match request.profile_id.as_deref() {
-                Some(id) => format!("找不到 id 为 {id} 的服务，请检查配置。"),
-                None => "没有已保存的连接，请先在图形界面中保存一个连接。".into(),
+                Some(id) => t!("cli-profile-not-found", id = id).to_string(),
+                None => t!("cli-no-profile").to_string(),
             };
-            diag::show_error("WebDAV Client", &message);
+            diag::show_error("RustWebDavClient", &message);
             std::process::exit(1);
         };
         let profile = profile.clone();
-        if let Err(error) = mount::run_mount(&profile_id, &profile, &request.drive) {
-            let title = mount_error_title(&error);
-            diag::show_error(title, &format!("挂载失败：{error}"));
+        if !mount::winfsp_install::is_installed() {
+            diag::show_error(
+                &t!("dlg-winfsp-title").to_string(),
+                &t!("cli-winfsp-missing").to_string(),
+            );
+            std::process::exit(1);
+        }
+        if let Err(failure) = mount::run_mount(&profile_id, &profile, &request.drive) {
+            let title = mount_error_title(failure.category);
+            diag::show_error(
+                &title,
+                &t!("cli-mount-failed", error = &failure.message).to_string(),
+            );
             std::process::exit(1);
         }
         return;
     }
 
     if let Err(error) = run_gui() {
-        diag::show_error("WebDAV Client", &format!("界面启动失败：{error}"));
+        diag::show_error(
+            "RustWebDavClient",
+            &t!("cli-gui-start-failed", error = &error.to_string()).to_string(),
+        );
         std::process::exit(1);
     }
 }
 
-/// A precise title for a mount failure. `run_mount` returns a string, but the
-/// startup PROPFIND error is generated from `DavError::Http` and always carries
-/// the HTTP status, so an auth rejection can be named instead of hiding behind
-/// a generic "mount failed".
-fn mount_error_title(error: &str) -> &'static str {
-    if error.contains("HTTP 401") || error.contains("HTTP 403") {
-        "用户名或密码错误"
-    } else if error.contains("网络连接失败") || error.contains("连接服务器失败") {
-        "服务器不可达"
-    } else {
-        "挂载失败"
+/// A precise title for a mount failure, derived from the structured category
+/// carried by the backend. Parsing localised text here would make the title
+/// change with the UI language and misclassify translated errors.
+fn mount_error_title(category: ErrorCategory) -> String {
+    match category {
+        ErrorCategory::Authentication => t!("badge-auth-failed").to_string(),
+        ErrorCategory::Network => t!("badge-network-failed").to_string(),
+        ErrorCategory::Other => t!("title-mount-failed").to_string(),
     }
 }
 
@@ -159,7 +180,7 @@ fn run_gui() -> Result<(), cpui::Error> {
     let config = config::load();
     let (light, dark) = ui::theme::themes();
 
-    let mut options = Options::new("WebDAV Client")
+    let mut options = Options::new("RustWebDavClient")
         .size(1040, 680)
         .min_size(760, 480)
         .appearance(Appearance::System)
@@ -176,7 +197,7 @@ fn run_gui() -> Result<(), cpui::Error> {
 #[cfg(test)]
 mod tests {
     use super::{MountArgs, autostart_requested, mount_args, mount_error_title, notify_args};
-    use crate::{message_window::MessageKind, task};
+    use crate::{message_window::MessageKind, task, webdav::ErrorCategory};
 
     #[test]
     fn app_icon_decodes() {
@@ -212,7 +233,7 @@ mod tests {
     fn task_name_is_stable() {
         // The name is the identity of the scheduled task across versions;
         // changing it would leave an orphaned old task behind.
-        assert_eq!(task::TASK_NAME, "WebDAV Client AutoMount");
+        assert_eq!(task::TASK_NAME, "RustWebDavClient AutoMount");
     }
 
     #[test]
@@ -229,19 +250,13 @@ mod tests {
 
     #[test]
     fn mount_error_title_names_auth_and_network_failures() {
+        crate::i18n::install();
         assert_eq!(
-            mount_error_title("连接服务器失败：PROPFIND 失败：HTTP 401 Unauthorized"),
+            mount_error_title(ErrorCategory::Authentication),
             "用户名或密码错误"
         );
-        assert_eq!(
-            mount_error_title("连接服务器失败：PROPFIND 失败：HTTP 403 Forbidden"),
-            "用户名或密码错误"
-        );
-        assert_eq!(
-            mount_error_title("连接服务器失败：网络连接失败：connection refused"),
-            "服务器不可达"
-        );
-        assert_eq!(mount_error_title("WinFsp 初始化失败：xyz"), "挂载失败");
+        assert_eq!(mount_error_title(ErrorCategory::Network), "服务器不可达");
+        assert_eq!(mount_error_title(ErrorCategory::Other), "挂载失败");
     }
 
     #[test]

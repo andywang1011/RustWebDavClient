@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use cpui::Waker;
+use cpui::{Waker, t};
 
+use crate::mount::winfsp_install;
 use crate::webdav::{ConnectionProfile, DavClient, DavError, DavItem, ErrorCategory};
 
 /// A single unit of remote work.
@@ -50,6 +51,9 @@ pub enum Job {
         from: String,
         to: String,
     },
+    /// Download and silently install WinFsp. Runs on the worker thread so the
+    /// GUI stays responsive during the network transfer and MSI install.
+    InstallWinFsp,
 }
 
 /// Why a reachability probe failed.
@@ -90,6 +94,11 @@ pub enum Event {
         done: u64,
         total: u64,
     },
+    /// Guided WinFsp installation finished. `Ok` carries a user-facing
+    /// success message; `Err` explains why mounting remains unavailable.
+    WinFspInstalled {
+        result: Result<String, String>,
+    },
 }
 
 /// Handle held by the application. `drain` is called from `App::update`.
@@ -105,7 +114,7 @@ impl Worker {
         let (events, receiver) = channel::<Event>();
 
         std::thread::Builder::new()
-            .name("webdav-worker".into())
+            .name("rustwebdavclient-worker".into())
             .spawn(move || {
                 while let Ok(job) = incoming.recv() {
                     let output = execute(job, &events);
@@ -212,7 +221,7 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
             let result = client.mkdir(&path).map_err(|e| e.to_string());
             Some(Event::Mutated {
                 result,
-                message: format!("已创建文件夹 “{name}”"),
+                message: t!("worker-created-folder", name = &name).to_string(),
             })
         }
         Job::Delete { client, path } => {
@@ -220,13 +229,16 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
             let result = client.delete(&path).map_err(|e| e.to_string());
             Some(Event::Mutated {
                 result,
-                message: format!("已删除 “{name}”"),
+                message: t!("worker-deleted", name = &name).to_string(),
             })
         }
         Job::Rename { client, from, to } => {
-            let message = format!("已重命名为 “{to}”");
+            let message = t!("worker-renamed", name = &to).to_string();
             let result = client.move_to(&from, &to, false).map_err(|e| e.to_string());
             Some(Event::Mutated { result, message })
         }
+        Job::InstallWinFsp => Some(Event::WinFspInstalled {
+            result: winfsp_install::install(),
+        }),
     }
 }

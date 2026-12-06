@@ -17,13 +17,16 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+use cpui::t;
+
 use crate::config;
 use crate::diag;
-use crate::webdav::{ConnectionProfile, DavClient};
+use crate::webdav::{ConnectionProfile, DavClient, ErrorCategory};
 
 use super::signal;
 use super::spawn_mount_child;
 use super::status::{self, MountState, MountStatus};
+use super::winfsp_install;
 
 /// Per-probe HTTP timeout. `DavClient::connect` allows 120s; that is far too
 /// long to wait for a NAS that is still booting.
@@ -101,7 +104,7 @@ fn backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str) -> bool
     log_event(
         "backoff",
         Some(id),
-        &format!("{reason}；{delay:?} 后重试"),
+        &t!("log-retry", reason = reason, delay = format!("{delay:?}")).to_string(),
         Some(*attempt),
         None,
     );
@@ -117,7 +120,7 @@ fn startup_backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str)
     log_event(
         "backoff",
         Some(id),
-        &format!("{reason}；{delay:?} 后重试"),
+        &t!("log-retry", reason = reason, delay = format!("{delay:?}")).to_string(),
         Some(*attempt),
         None,
     );
@@ -151,14 +154,20 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
         attempt += 1;
         match DavClient::probe(profile, PROBE_TIMEOUT) {
             Ok(()) => {
-                log_event("probe_ok", Some(id), "服务可达", Some(attempt), None);
+                log_event(
+                    "probe_ok",
+                    Some(id),
+                    &t!("log-probe-ok").to_string(),
+                    Some(attempt),
+                    None,
+                );
                 return NetworkWait::Ready;
             }
             Err(error) if error.is_auth() => {
                 log_event(
                     "probe_auth_failed",
                     Some(id),
-                    &format!("认证失败，停止重试：{error}"),
+                    &t!("log-auth-stop", error = error.to_string()).to_string(),
                     Some(attempt),
                     None,
                 );
@@ -169,7 +178,7 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
                     log_event(
                         "probe_timeout",
                         Some(id),
-                        &format!("等待网络超时：{error}"),
+                        &t!("log-network-timeout", error = error.to_string()).to_string(),
                         Some(attempt),
                         None,
                     );
@@ -179,7 +188,12 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
                 log_event(
                     "probe_retry",
                     Some(id),
-                    &format!("{error}；{delay:?} 后重试"),
+                    &t!(
+                        "log-retry",
+                        reason = &error.to_string(),
+                        delay = format!("{delay:?}")
+                    )
+                    .to_string(),
                     Some(attempt),
                     None,
                 );
@@ -225,23 +239,23 @@ fn drive_conflict(
     profiles: &[ConnectionProfile],
 ) -> Option<String> {
     let Some(ch) = config::valid_letter(&profile.drive) else {
-        return Some("未指定有效盘符".into());
+        return Some(t!("err-drive-invalid").to_string());
     };
     if profiles
         .iter()
         .any(|p| p.id != id && config::valid_letter(&p.drive) == Some(ch))
     {
-        return Some(format!("盘符 {} 已被其他服务配置", profile.drive));
+        return Some(t!("err-drive-config-conflict", drive = &profile.drive).to_string());
     }
     let known: HashSet<String> = profiles.iter().map(|p| p.id.clone()).collect();
     if status::scan_mounts(&known, status::now_secs(), status::process_alive)
         .iter()
         .any(|s| s.profile_id != id && config::valid_letter(&s.drive) == Some(ch))
     {
-        return Some(format!("盘符 {} 已被其他挂载占用", profile.drive));
+        return Some(t!("err-drive-mount-conflict", drive = &profile.drive).to_string());
     }
     if config::system_drives().contains(&ch) {
-        return Some(format!("盘符 {} 已被系统占用", profile.drive));
+        return Some(t!("err-drive-system-conflict", drive = &profile.drive).to_string());
     }
     None
 }
@@ -268,8 +282,9 @@ fn confirmation(
 }
 
 enum ChildOutcome {
-    /// Mount confirmed. `Option<String>` is the failure reason when false.
-    Confirmed(Option<String>),
+    /// Mount confirmed. The first field is the failure reason when false; the
+    /// second is the structured reason from the status file, when available.
+    Confirmed(Option<String>, Option<ErrorCategory>),
     Exited(Option<i32>),
     TimedOut,
     Stopped,
@@ -277,9 +292,12 @@ enum ChildOutcome {
 
 impl ChildOutcome {
     /// Whether the failure was an auth rejection, which must not be retried.
+    /// Structured categories win; the text check only covers status files
+    /// written by an older build that had no category field.
     fn is_auth_failure(&self) -> bool {
         match self {
-            Self::Confirmed(Some(error)) => mount_error_is_auth(error),
+            Self::Confirmed(_, Some(ErrorCategory::Authentication)) => true,
+            Self::Confirmed(Some(error), None) => mount_error_is_auth(error),
             _ => false,
         }
     }
@@ -309,11 +327,14 @@ fn wait_for_result(id: &str, child: &mut Child, stop: &AtomicBool) -> ChildOutco
         let now = status::now_secs();
         if let Some(record) = status::read_status(id) {
             match confirmation(&record, pid, now, status::process_alive) {
-                Some(true) => return ChildOutcome::Confirmed(None),
+                Some(true) => return ChildOutcome::Confirmed(None, None),
                 Some(false) => {
-                    let error = record.error.unwrap_or_else(|| "未知错误".into());
+                    let category = record.category;
+                    let error = record
+                        .error
+                        .unwrap_or_else(|| t!("badge-unknown-error").to_string());
                     log_event("failed", Some(id), &error, None, Some(pid));
-                    return ChildOutcome::Confirmed(Some(error));
+                    return ChildOutcome::Confirmed(Some(error), category);
                 }
                 None => {}
             }
@@ -371,7 +392,13 @@ fn wait_external_exit(id: &str, pid: u32, stop: &AtomicBool) -> ExternalExit {
 /// Per-service supervisor. Owned by one thread for the whole time the service
 /// has `auto_mount` enabled.
 fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles: SharedProfiles) {
-    log_event("watch_start", Some(&id), "开始守护服务", None, None);
+    log_event(
+        "watch_start",
+        Some(&id),
+        &t!("log-watch-start").to_string(),
+        None,
+        None,
+    );
     let mut attempt = 0u32;
     // A GUI unmount is a deliberate act: do not start it again on our own.
     // Publish it so the main loop can retire an entirely idle supervisor.
@@ -387,7 +414,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             log_event(
                 "watch_stop",
                 Some(&id),
-                "守护结束：自动挂载已关闭",
+                &t!("log-watch-stop-auto").to_string(),
                 None,
                 None,
             );
@@ -401,7 +428,13 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             guard.iter().find(|p| p.id == id).cloned()
         };
         let Some(profile) = profile else {
-            log_event("watch_stop", Some(&id), "守护结束：服务已删除", None, None);
+            log_event(
+                "watch_stop",
+                Some(&id),
+                &t!("log-watch-stop-deleted").to_string(),
+                None,
+                None,
+            );
             break;
         };
 
@@ -415,7 +448,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                     log_event(
                         "credentials_changed",
                         Some(&id),
-                        "凭据已更新，恢复挂载尝试",
+                        &t!("log-credentials-changed").to_string(),
                         None,
                         None,
                     );
@@ -433,7 +466,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                 log_event(
                     "adopted",
                     Some(&id),
-                    "接管用户重新挂载的进程",
+                    &t!("log-adopt-user").to_string(),
                     None,
                     Some(pid),
                 );
@@ -450,7 +483,12 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                         idle.store(true, Ordering::Relaxed);
                     }
                     ExternalExit::Crashed => {
-                        if !backoff(&id, &mut attempt, &stop, "接管的挂载已退出") {
+                        if !backoff(
+                            &id,
+                            &mut attempt,
+                            &stop,
+                            &t!("log-adopt-exited").to_string(),
+                        ) {
                             break;
                         }
                     }
@@ -466,7 +504,13 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
         if let Some(record) = status::read_status(&id)
             && mount_active(&record, status::now_secs(), status::process_alive)
         {
-            log_event("adopted", Some(&id), "接管已有挂载", None, Some(record.pid));
+            log_event(
+                "adopted",
+                Some(&id),
+                &t!("log-adopt-existing").to_string(),
+                None,
+                Some(record.pid),
+            );
             match wait_external_exit(&id, record.pid, &stop) {
                 ExternalExit::Stopped => break,
                 ExternalExit::Suppressed => {
@@ -478,7 +522,12 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                     idle.store(true, Ordering::Relaxed);
                 }
                 ExternalExit::Crashed => {
-                    if !backoff(&id, &mut attempt, &stop, "接管的挂载已退出") {
+                    if !backoff(
+                        &id,
+                        &mut attempt,
+                        &stop,
+                        &t!("log-adopt-exited").to_string(),
+                    ) {
                         break;
                     }
                 }
@@ -495,7 +544,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                 log_event(
                     "auth_suspended",
                     Some(&id),
-                    &format!("认证失败，挂起直到凭据变更：{error}"),
+                    &t!("log-auth-suspended", error = &error).to_string(),
                     None,
                     None,
                 );
@@ -506,7 +555,12 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                 continue;
             }
             NetworkWait::Timeout => {
-                if !backoff(&id, &mut attempt, &stop, "网络不可达") {
+                if !backoff(
+                    &id,
+                    &mut attempt,
+                    &stop,
+                    &t!("log-network-unreachable").to_string(),
+                ) {
                     break;
                 }
                 continue;
@@ -529,7 +583,12 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             Ok(child) => child,
             Err(error) => {
                 log_event("spawn_failed", Some(&id), &error, None, None);
-                if !backoff(&id, &mut attempt, &stop, "启动挂载进程失败") {
+                if !backoff(
+                    &id,
+                    &mut attempt,
+                    &stop,
+                    &t!("log-spawn-failed").to_string(),
+                ) {
                     break;
                 }
                 continue;
@@ -539,7 +598,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
         log_event(
             "spawned",
             Some(&id),
-            &format!("已启动挂载进程 → {}", profile.drive),
+            &t!("log-spawned", drive = &profile.drive).to_string(),
             None,
             Some(pid),
         );
@@ -553,7 +612,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             log_event(
                 "auth_suspended",
                 Some(&id),
-                "挂载时认证失败，挂起直到凭据变更",
+                &t!("log-auth-mount-suspended").to_string(),
                 None,
                 Some(pid),
             );
@@ -565,20 +624,26 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
         }
         let startup_failure = matches!(&outcome, ChildOutcome::Exited(_));
         let exit_code = match outcome {
-            ChildOutcome::Confirmed(None) => {
-                log_event("mounted", Some(&id), "挂载已确认", None, Some(pid));
+            ChildOutcome::Confirmed(None, _) => {
+                log_event(
+                    "mounted",
+                    Some(&id),
+                    &t!("log-mounted-confirmed").to_string(),
+                    None,
+                    Some(pid),
+                );
                 // A healthy mount clears the failure streak; otherwise a
                 // service that crashes once an hour would keep climbing to
                 // the 60s cap forever.
                 attempt = 0;
                 wait_child_exit(&mut child, &stop)
             }
-            ChildOutcome::Confirmed(Some(_)) => wait_child_exit(&mut child, &stop),
+            ChildOutcome::Confirmed(Some(_), _) => wait_child_exit(&mut child, &stop),
             ChildOutcome::Exited(code) => {
                 log_event(
                     "child_exit_early",
                     Some(&id),
-                    "挂载进程在确认前退出",
+                    &t!("log-child-early-exit").to_string(),
                     None,
                     Some(pid),
                 );
@@ -588,7 +653,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                 log_event(
                     "confirm_timeout",
                     Some(&id),
-                    &format!("30 秒内未确认挂载结果（PID {pid}）"),
+                    &t!("log-confirm-timeout", pid = pid).to_string(),
                     None,
                     Some(pid),
                 );
@@ -603,7 +668,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
         log_event(
             "child_exit",
             Some(&id),
-            &format!("挂载进程退出，退出码 {code:?}"),
+            &t!("log-child-exit", code = format!("{code:?}")).to_string(),
             None,
             Some(pid),
         );
@@ -611,7 +676,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             log_event(
                 "suppressed",
                 Some(&id),
-                "用户主动卸载，暂停拉起",
+                &t!("log-suppressed").to_string(),
                 None,
                 Some(pid),
             );
@@ -621,15 +686,31 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
             continue;
         }
         let retry = if startup_failure {
-            startup_backoff(&id, &mut attempt, &stop, "挂载进程启动失败")
+            startup_backoff(
+                &id,
+                &mut attempt,
+                &stop,
+                &t!("log-mount-start-failed").to_string(),
+            )
         } else {
-            backoff(&id, &mut attempt, &stop, "挂载进程异常退出")
+            backoff(
+                &id,
+                &mut attempt,
+                &stop,
+                &t!("log-child-crashed").to_string(),
+            )
         };
         if !retry {
             break;
         }
     }
-    log_event("watch_end", Some(&id), "守护线程退出", None, None);
+    log_event(
+        "watch_end",
+        Some(&id),
+        &t!("log-watch-end").to_string(),
+        None,
+        None,
+    );
 }
 
 struct Watcher {
@@ -663,7 +744,7 @@ mod instance {
 
     impl Guard {
         pub fn acquire() -> Option<Self> {
-            let name: Vec<u16> = std::ffi::OsStr::new("Local\\WebDavClient-AutoStart")
+            let name: Vec<u16> = std::ffi::OsStr::new("Local\\RustWebDavClient-AutoStart")
                 .encode_wide()
                 .chain(Some(0))
                 .collect();
@@ -708,6 +789,9 @@ mod instance {
 /// nothing watched them after a forced kill. The temporary guard is dropped
 /// before spawning so the child can acquire the mutex itself.
 pub fn ensure_running() -> Result<bool, String> {
+    if !winfsp_install::is_installed() {
+        return Ok(false);
+    }
     if instance::Guard::acquire().is_none() {
         return Ok(false);
     }
@@ -717,7 +801,8 @@ pub fn ensure_running() -> Result<bool, String> {
     if status::is_idle() {
         return Ok(false);
     }
-    let exe = std::env::current_exe().map_err(|error| format!("无法定位程序文件：{error}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|error| t!("err-locate-exe", error = error.to_string()).to_string())?;
     let mut command = Command::new(exe);
     command.arg("--autostart");
     command
@@ -731,7 +816,7 @@ pub fn ensure_running() -> Result<bool, String> {
     }
     command
         .spawn()
-        .map_err(|error| format!("启动自动挂载守护失败：{error}"))?;
+        .map_err(|error| t!("err-autostart-spawn", error = error.to_string()).to_string())?;
     Ok(true)
 }
 
@@ -740,10 +825,26 @@ pub fn ensure_running() -> Result<bool, String> {
 /// making the scheduled task look like it keeps failing to launch.
 pub fn run() {
     let Some(_guard) = instance::Guard::acquire() else {
-        log_event("skip", None, "已有 autostart 实例在运行", None, None);
+        log_event(
+            "skip",
+            None,
+            &t!("log-already-running").to_string(),
+            None,
+            None,
+        );
         return;
     };
-    log_event("start", None, "自动挂载守护启动", None, None);
+    if !winfsp_install::is_installed() {
+        log_event("skip", None, &t!("log-no-winfsp").to_string(), None, None);
+        return;
+    }
+    log_event(
+        "start",
+        None,
+        &t!("log-autostart-start").to_string(),
+        None,
+        None,
+    );
 
     let profiles: SharedProfiles = Arc::new(Mutex::new(Vec::new()));
     let mut watchers: HashMap<String, Watcher> = HashMap::new();
@@ -821,7 +922,13 @@ pub fn run() {
                     handle: Some(handle),
                 },
             );
-            log_event("watch_started", Some(&id), "已启动服务守护", None, None);
+            log_event(
+                "watch_started",
+                Some(&id),
+                &t!("log-watch-started").to_string(),
+                None,
+                None,
+            );
         }
 
         // Nothing left to watch means every mount was intentionally stopped.
@@ -838,7 +945,7 @@ pub fn run() {
             log_event(
                 "idle_exit",
                 None,
-                "所有服务已主动卸载，守护进程退出",
+                &t!("log-idle-exit").to_string(),
                 None,
                 None,
             );
@@ -867,7 +974,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use crate::webdav::ConnectionProfile;
+    use crate::webdav::{ConnectionProfile, ErrorCategory};
 
     use super::{
         ChildOutcome, MountState, NetworkWait, backoff, confirmation, credential_fingerprint,
@@ -881,6 +988,7 @@ mod tests {
             pid,
             state,
             error: None,
+            category: None,
             heartbeat,
             started_at: 900,
         }
@@ -888,6 +996,7 @@ mod tests {
 
     #[test]
     fn drive_conflict_rejects_duplicate_configured_letter() {
+        crate::i18n::install();
         let a = ConnectionProfile {
             id: "svc_a".into(),
             drive: "X:".into(),
@@ -1005,13 +1114,19 @@ mod tests {
 
     #[test]
     fn child_confirmed_auth_failure_is_detected() {
-        let auth = ChildOutcome::Confirmed(Some(
-            "连接服务器失败：PROPFIND 失败：HTTP 401 Unauthorized".into(),
-        ));
+        // Structured category wins even when the message contains no HTTP code.
+        let auth = ChildOutcome::Confirmed(None, Some(ErrorCategory::Authentication));
         assert!(auth.is_auth_failure());
-        let network = ChildOutcome::Confirmed(Some("网络连接失败".into()));
+        // Older status files have no category; fall back to the HTTP code.
+        let legacy =
+            ChildOutcome::Confirmed(Some("PROPFIND 失败：HTTP 401 Unauthorized".into()), None);
+        assert!(legacy.is_auth_failure());
+        let network = ChildOutcome::Confirmed(
+            Some("server unreachable".into()),
+            Some(ErrorCategory::Network),
+        );
         assert!(!network.is_auth_failure());
-        assert!(!ChildOutcome::Confirmed(None).is_auth_failure());
+        assert!(!ChildOutcome::Confirmed(None, None).is_auth_failure());
     }
 
     #[test]

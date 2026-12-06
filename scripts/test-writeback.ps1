@@ -26,7 +26,7 @@ $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ExePath) {
     # Match build-winfsp.ps1: Release by default, -DebugBuild for development.
     $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
-    $ExePath = Join-Path $projectRoot "target\$profileDir\webdav-client.exe"
+    $ExePath = Join-Path $projectRoot "target\$profileDir\RustWebDavClient.exe"
 }
 if (-not $ExePath -or -not (Test-Path $ExePath)) {
     $buildHint = if ($DebugBuild) { '-DebugBuild' } else { '' }
@@ -39,9 +39,9 @@ $driveRoot = $Drive + '\'
 if (Test-Path $driveRoot) {
     throw "$Drive 已挂载。请先关闭原有挂载进程再运行本脚本。"
 }
-$running = Get-CimInstance Win32_Process -Filter "Name = 'webdav-client.exe'" -ErrorAction SilentlyContinue
+$running = Get-CimInstance Win32_Process -Filter "Name = 'RustWebDavClient.exe'" -ErrorAction SilentlyContinue
 if ($running) {
-    throw "已有 webdav-client.exe 进程在运行（PID: $($running.ProcessId -join ', ')），请先关闭。"
+    throw "已有 RustWebDavClient.exe 进程在运行（PID: $($running.ProcessId -join ', ')），请先关闭。"
 }
 
 # PowerShell 5.1 Start-Process throws when the environment contains
@@ -91,7 +91,7 @@ function Get-PendingForTest([string]$pendingFile, [string]$needle) {
     @($items | Where-Object { $_.path -like "*$needle*" })
 }
 
-$spoolDir = Join-Path $env:TEMP 'webdav-client-spool'
+$spoolDir = Join-Path $env:TEMP 'RustWebDavClient-spool'
 $pendingFile = Join-Path $spoolDir 'pending.json'
 # All diagnostics now live in <exe dir>\logs\YYYYMMDD.log (local date).
 $logDir = Join-Path (Split-Path $ExePath -Parent) 'logs'

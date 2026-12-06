@@ -40,7 +40,7 @@ fn mutex_name(exe: &Path) -> Vec<u16> {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let name = format!(r"Local\WebDAVClient-Log-{hash:016x}");
+    let name = format!(r"Local\RustWebDavClient-Log-{hash:016x}");
     OsStr::new(&name).encode_wide().chain(Some(0)).collect()
 }
 
@@ -75,7 +75,7 @@ impl Drop for ProcessMutex {
 }
 
 fn exe_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("webdav-client.exe"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("RustWebDavClient.exe"))
 }
 
 fn log_dir() -> PathBuf {
@@ -179,13 +179,13 @@ mod tests {
 
     #[test]
     fn mutex_name_is_stable_and_exe_specific() {
-        let a = mutex_name(Path::new(r"C:\App\webdav-client.exe"));
-        let b = mutex_name(Path::new(r"C:\App\webdav-client.exe"));
-        let c = mutex_name(Path::new(r"D:\Other\webdav-client.exe"));
+        let a = mutex_name(Path::new(r"C:\App\RustWebDavClient.exe"));
+        let b = mutex_name(Path::new(r"C:\App\RustWebDavClient.exe"));
+        let c = mutex_name(Path::new(r"D:\Other\RustWebDavClient.exe"));
         assert_eq!(a, b);
         assert_ne!(a, c);
         // Windows paths are case-insensitive.
-        assert_eq!(a, mutex_name(Path::new(r"C:\APP\WebDAV-Client.EXE")));
+        assert_eq!(a, mutex_name(Path::new(r"C:\APP\RUSTWEBDAVCLIENT.EXE")));
     }
 
     #[test]

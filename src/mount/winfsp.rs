@@ -16,11 +16,13 @@ use ::winfsp::filesystem::{
 };
 use ::winfsp::host::{CoarseGuard, FileSystemHost, VolumeParams};
 use ::winfsp::{Result, U16CStr};
+use cpui::t;
 use windows::Win32::Foundation::{
     STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_INVALID_DEVICE_REQUEST,
     STATUS_IO_DEVICE_ERROR, STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_NOT_FOUND,
 };
 
+use crate::mount::MountFailure;
 use crate::mount::writeback::{ItemCache, WritebackManager};
 use crate::webdav::{
     ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent,
@@ -671,25 +673,36 @@ pub fn mount(
     profile: &ConnectionProfile,
     drive: &str,
     on_mounted: impl FnOnce(),
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), MountFailure> {
     // Must happen before the first WinFsp call: the exe delay-loads this DLL,
     // so the module is only resolved when winfsp_init() runs.
-    crate::mount::dll::ensure_dll()?;
+    crate::mount::dll::ensure_dll().map_err(MountFailure::other)?;
     // `winfsp_init_or_die` exits with a bare code and skips our status file;
     // surface the concrete error so the supervisor can report and retry.
-    let _init = ::winfsp::winfsp_init().map_err(|error| format!("WinFsp 初始化失败：{error:?}"))?;
-    let client = Arc::new(DavClient::connect(profile).map_err(|e| e.to_string())?);
-    client
-        .list("/", 1)
-        .map_err(|e| format!("连接服务器失败：{e}"))?;
+    let _init = ::winfsp::winfsp_init().map_err(|error| {
+        MountFailure::other(t!("err-winfsp-init", error = format!("{error:?}")).to_string())
+    })?;
+    let client = Arc::new(DavClient::connect(profile).map_err(|e| {
+        let category = e.category();
+        MountFailure::new(e.to_string(), category)
+    })?);
+    client.list("/", 1).map_err(|e| {
+        let category = e.category();
+        MountFailure::new(
+            t!("err-connect-server", error = e.to_string()).to_string(),
+            category,
+        )
+    })?;
 
-    let spool_dir = std::env::temp_dir().join("webdav-client-spool");
-    std::fs::create_dir_all(&spool_dir).map_err(|e| format!("无法创建写入缓存目录：{e}"))?;
+    let spool_dir = std::env::temp_dir().join("RustWebDavClient-spool");
+    std::fs::create_dir_all(&spool_dir)
+        .map_err(|e| MountFailure::other(t!("err-spool-dir", error = e.to_string()).to_string()))?;
 
     let cache: ItemCache = Arc::new(RwLock::new(HashMap::new()));
     let writebacks = Arc::new(
-        WritebackManager::new(client.clone(), spool_dir.clone(), cache.clone())
-            .map_err(|e| format!("初始化写回重试队列失败：{e}"))?,
+        WritebackManager::new(client.clone(), spool_dir.clone(), cache.clone()).map_err(|e| {
+            MountFailure::other(t!("err-writeback-init", error = e.to_string()).to_string())
+        })?,
     );
     writebacks.clone().start();
 
@@ -704,14 +717,20 @@ pub fn mount(
         params,
         DavFs::new(client, spool_dir, cache, writebacks, volume_label),
     )
-    .map_err(|e| format!("创建文件系统失败：{e:?}"))?;
-    host.mount(drive.to_owned())
-        .map_err(|e| format!("挂载 {drive} 失败：{e:?}"))?;
-    FileSystemHost::<DavFs, CoarseGuard>::start(&mut host)
-        .map_err(|e| format!("启动文件系统失败：{e:?}"))?;
+    .map_err(|e| {
+        MountFailure::other(t!("err-create-filesystem", error = format!("{e:?}")).to_string())
+    })?;
+    host.mount(drive.to_owned()).map_err(|e| {
+        MountFailure::other(
+            t!("err-mount-drive", drive = drive, error = format!("{e:?}")).to_string(),
+        )
+    })?;
+    FileSystemHost::<DavFs, CoarseGuard>::start(&mut host).map_err(|e| {
+        MountFailure::other(t!("err-start-filesystem", error = format!("{e:?}")).to_string())
+    })?;
 
     on_mounted();
-    crate::diag::log_info(&format!("WebDAV 已挂载为 {drive}；关闭进程即卸载。"));
+    crate::diag::log_info(&t!("log-mounted", drive = drive).to_string());
     loop {
         std::thread::park();
     }

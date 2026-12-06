@@ -10,17 +10,22 @@ $ErrorActionPreference = 'Stop'
 # Follow the same profile as build-winfsp.ps1 instead of hard-coding a path.
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $profileDir = if ($DebugBuild) { 'debug' } else { 'release' }
-$exe = Join-Path $projectRoot "target\$profileDir\webdav-client.exe"
+$exe = Join-Path $projectRoot "target\$profileDir\RustWebDavClient.exe"
 $buildHint = if ($DebugBuild) { '-DebugBuild' } else { '' }
 if (-not (Test-Path $exe)) { throw "找不到 exe：$exe（先运行 .\scripts\build-winfsp.ps1 $buildHint）" }
 
-$spool = Join-Path $env:TEMP 'webdav-client-spool'
+$spool = Join-Path $env:TEMP 'RustWebDavClient-spool'
 $mounts = Join-Path $spool 'mounts'
 
 # Resolve the profile id: use the argument, or the first saved profile.
 if ([string]::IsNullOrWhiteSpace($ProfileId)) {
-    $configPath = Join-Path $env:APPDATA 'WebDAVClient\connections.json'
-    if (-not (Test-Path $configPath)) { throw "找不到配置文件：$configPath" }
+    $configCandidates = @(
+        (Join-Path (Split-Path $exe -Parent) 'connections.json'),
+        (Join-Path $env:APPDATA 'RustWebDavClient\connections.json'),
+        (Join-Path $env:APPDATA 'WebDAVClient\connections.json')
+    )
+    $configPath = $configCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $configPath) { throw "找不到配置文件：exe 同目录或 %APPDATA%\RustWebDavClient\connections.json" }
     $config = [System.IO.File]::ReadAllText($configPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     if (@($config.profiles).Count -eq 0) { throw '配置里没有任何服务，请先在 GUI 保存一个连接。' }
     $ProfileId = $config.profiles[0].id

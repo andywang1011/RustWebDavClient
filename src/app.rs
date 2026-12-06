@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Tone, Ui,
+    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Tone, Ui, t,
 };
 use url::Url;
 
@@ -19,6 +19,32 @@ use crate::mount::{
 use crate::task;
 use crate::webdav::{AuthKind, ConnectionProfile, DavClient, DavItem, ErrorCategory, join, parent};
 use crate::worker::{Event, Job, ProbeFailure, Worker};
+
+/// How long to keep repainting after a mount/unmount request. The child
+/// process writes its status file asynchronously, so the badge cannot be
+/// finalised on the click frame alone. Kept short: it only bridges the gap
+/// until the first status poll sees the result.
+const SETTLE_REPAINT: Duration = Duration::from_secs(6);
+
+/// Status-file scan interval while an operation is settling.
+const SETTLE_SCAN_INTERVAL: Duration = Duration::from_millis(200);
+/// Normal idle scan interval.
+const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A settle deadline is active while `now` is still before it.
+fn is_settling(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|deadline| now < deadline)
+}
+
+/// Poll interval for the current frame: fast during a settle window, slow
+/// otherwise.
+fn scan_interval(settling: bool) -> Duration {
+    if settling {
+        SETTLE_SCAN_INTERVAL
+    } else {
+        IDLE_SCAN_INTERVAL
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -67,8 +93,8 @@ impl ProbeOutcome {
 
     fn badge(&self) -> String {
         match self {
-            Self::Reachable => "未挂载".into(),
-            Self::Failed { category, .. } => category.label().into(),
+            Self::Reachable => t!("badge-unmounted").to_string(),
+            Self::Failed { category, .. } => category.label(),
         }
     }
 
@@ -95,7 +121,7 @@ impl ServiceStatus {
             Some(MountState::Failed) => Self::Failed(
                 status
                     .and_then(|status| status.error.clone())
-                    .unwrap_or_else(|| "未知错误".into()),
+                    .unwrap_or_else(|| t!("badge-unknown-error").to_string()),
             ),
             None => Self::Unmounted,
         }
@@ -103,15 +129,15 @@ impl ServiceStatus {
 
     fn label(&self, probe: Option<&ProbeOutcome>) -> String {
         match self {
-            Self::Mounted => "已挂载".into(),
-            Self::Starting => "启动中".into(),
+            Self::Mounted => t!("badge-mounted").to_string(),
+            Self::Starting => t!("badge-starting").to_string(),
             Self::Failed(error) => {
                 let short: String = error.chars().take(24).collect();
-                format!("挂载失败：{short}")
+                t!("badge-mount-failed", error = &short).to_string()
             }
             Self::Unmounted => match probe {
                 Some(outcome) => outcome.badge(),
-                None => "检测中".into(),
+                None => t!("badge-detecting").to_string(),
             },
         }
     }
@@ -147,7 +173,9 @@ impl ServiceRow {
             // Only opted-in services are probed. A service whose auto_mount
             // switch is off has no pending check, so "detecting" would be a
             // permanent lie; report the plain state instead.
-            (ServiceStatus::Unmounted, None) if !self.auto_mount => "未挂载".into(),
+            (ServiceStatus::Unmounted, None) if !self.auto_mount => {
+                t!("badge-unmounted").to_string()
+            }
             _ => self.mount.label(self.probe.as_ref()),
         }
     }
@@ -176,6 +204,10 @@ pub struct ClientApp {
     last_scan: Option<Instant>,
     last_supervisor_check: Option<Instant>,
     refresh_requested: bool,
+    /// Deadline for temporary repaints after a mount/unmount click. cpui only
+    /// redraws on an event; the mount child writes its status file later, so
+    /// without this the badge stays stale until the next mouse click.
+    settle_until: Option<Instant>,
     browser_profile_id: Option<String>,
     pending_delete_profile: Option<String>,
 
@@ -208,6 +240,13 @@ pub struct ClientApp {
     /// window, so it uses the same theme as the rest of the UI.
     pending_error: Option<(String, String)>,
 
+    // WinFsp runtime availability. Browsing still works without it, but every
+    // mount path (button, switch, supervisor) is gated on this flag.
+    winfsp_available: bool,
+    winfsp_prompt: bool,
+    winfsp_prompt_seen: bool,
+    winfsp_installing: bool,
+
     // File dialogs are asynchronous; flags prevent duplicate submissions.
     want_upload: bool,
     download_target: Option<usize>,
@@ -216,6 +255,9 @@ pub struct ClientApp {
 
 impl ClientApp {
     pub fn new(config: Config) -> Self {
+        // `main` already installs the catalog; this also covers unit tests and
+        // any embedding that constructs the app directly.
+        crate::i18n::install();
         let profile_index = config
             .last_profile
             .min(config.profiles.len().saturating_sub(1));
@@ -227,6 +269,8 @@ impl ClientApp {
                 auth: AuthKind::Anonymous,
                 ..Default::default()
             });
+        let winfsp_available = crate::mount::winfsp_install::is_installed();
+        let winfsp_prompt = !winfsp_available && !config.winfsp_install_declined;
         Self {
             config,
             worker: None,
@@ -240,6 +284,7 @@ impl ClientApp {
             last_scan: None,
             last_supervisor_check: None,
             refresh_requested: false,
+            settle_until: None,
             browser_profile_id: None,
             pending_delete_profile: None,
             profile_index,
@@ -256,11 +301,15 @@ impl ClientApp {
             sort: None,
             busy: None,
             progress: None,
-            status: "准备就绪".into(),
+            status: t!("status-ready").to_string(),
             new_folder_name: String::new(),
             rename_name: String::new(),
             pending_delete: None,
             pending_error: None,
+            winfsp_available,
+            winfsp_prompt,
+            winfsp_prompt_seen: false,
+            winfsp_installing: false,
             want_upload: false,
             download_target: None,
             upload_progress_id: 0,
@@ -315,7 +364,7 @@ impl ClientApp {
             ..Default::default()
         };
         self.view = View::Edit;
-        self.status = "新建服务".into();
+        self.status = t!("status-new-service").to_string();
         self.prepare_drive_choices();
     }
 
@@ -326,7 +375,7 @@ impl ClientApp {
         self.profile_index = index;
         self.form = self.config.profiles[index].clone();
         self.view = View::Edit;
-        self.status = format!("编辑服务：{}", self.form.display_name());
+        self.status = t!("status-edit-service", name = &self.form.display_name()).to_string();
         self.prepare_drive_choices();
     }
 
@@ -344,14 +393,14 @@ impl ClientApp {
         if self.mount_states.contains_key(id)
             && let Err(error) = self.unmount_service(id)
         {
-            self.status = format!("删除失败，无法卸载服务：{error}");
+            self.status = t!("status-delete-unmount-failed", error = &error).to_string();
             return;
         }
         let Some(removed) = self.config.remove_by_id(id) else {
             return;
         };
         if let Err(error) = config::save(&self.config) {
-            self.status = format!("删除服务失败：{error}");
+            self.status = t!("status-delete-failed", error = &error.to_string()).to_string();
             // Keep the in-memory removal visible, but tell the user that a
             // restart will bring the service back.
             self.config.profiles.push(removed);
@@ -361,7 +410,7 @@ impl ClientApp {
         self.probing.remove(id);
         self.mount_states.remove(id);
         self.failures.remove(id);
-        self.status = format!("已删除服务：{}", removed.display_name());
+        self.status = t!("status-deleted", name = &removed.display_name()).to_string();
     }
 
     /// Write the visible form back into the persisted profile list. A brand
@@ -386,7 +435,7 @@ impl ClientApp {
         match config::save(&self.config) {
             Ok(()) => true,
             Err(error) => {
-                self.status = format!("保存服务失败：{error}");
+                self.status = t!("status-save-failed", error = &error.to_string()).to_string();
                 false
             }
         }
@@ -408,7 +457,7 @@ impl ClientApp {
         system: &HashSet<char>,
     ) -> Option<String> {
         let Some(ch) = config::valid_letter(drive) else {
-            return Some("盘符无效".into());
+            return Some(t!("drive-invalid").to_string());
         };
         let other = except_id.unwrap_or("");
         if self
@@ -417,19 +466,19 @@ impl ClientApp {
             .iter()
             .any(|profile| profile.id != other && config::valid_letter(&profile.drive) == Some(ch))
         {
-            return Some("盘符已被其他服务配置".into());
+            return Some(t!("drive-config-conflict").to_string());
         }
         if self.mount_states.values().any(|status| {
             status.profile_id != other && config::valid_letter(&status.drive) == Some(ch)
         }) {
-            return Some("盘符已被其他挂载占用".into());
+            return Some(t!("drive-mount-conflict").to_string());
         }
         let own_drive = except_id
             .and_then(|id| self.mount_states.get(id))
             .and_then(|status| config::valid_letter(&status.drive))
             == Some(ch);
         if !own_drive && system.contains(&ch) {
-            return Some("盘符已被系统占用".into());
+            return Some(t!("drive-system-conflict").to_string());
         }
         None
     }
@@ -439,23 +488,38 @@ impl ClientApp {
             return;
         };
         if profile.drive.trim().is_empty() {
-            self.status = "请先在配置中指定盘符".into();
+            self.status = t!("status-mount-no-drive").to_string();
             return;
         }
         if let Some(reason) = self.drive_conflict(&profile.drive, Some(id)) {
-            self.status = format!("无法挂载 {}：{reason}", profile.display_name());
+            self.status = t!(
+                "status-mount-failed",
+                name = &profile.display_name(),
+                reason = &reason
+            )
+            .to_string();
+            return;
+        }
+        if !self.winfsp_available {
+            self.status = t!("status-mount-no-winfsp").to_string();
             return;
         }
         match mount::spawn_mount(id, &profile.drive) {
             Ok(_) => {
-                self.status = format!("正在挂载 {} → {}", profile.display_name(), profile.drive);
+                self.status = t!(
+                    "status-mounting",
+                    name = &profile.display_name(),
+                    drive = &profile.drive
+                )
+                .to_string();
                 // A previous supervisor may have retired while idle. Clear
                 // that marker and bring it back so this mount is watched too.
                 mount::status::clear_idle();
                 self.ensure_supervisor();
                 self.refresh_requested = true;
+                self.settle_until = Some(Instant::now() + SETTLE_REPAINT);
             }
-            Err(error) => self.status = format!("启动挂载失败：{error}"),
+            Err(error) => self.status = t!("status-mount-spawn-failed", error = &error).to_string(),
         }
     }
 
@@ -474,7 +538,7 @@ impl ClientApp {
 
     fn unmount_service_impl(&mut self, id: &str, disable_auto_mount: bool) -> Result<(), String> {
         let Some(status) = self.mount_states.get(id).cloned() else {
-            return Err("服务当前未挂载".into());
+            return Err(t!("error-not-mounted").to_string());
         };
         let name = self
             .config
@@ -492,12 +556,16 @@ impl ClientApp {
                 .is_some_and(|profile| profile.auto_mount);
             if self.config.set_auto_mount(id, false) {
                 match config::save(&self.config) {
-                    Ok(()) => self.status = format!("已卸载并关闭自动挂载：{name}"),
+                    Ok(()) => {
+                        self.status = t!("status-unmounted-auto-off", name = &name).to_string()
+                    }
                     Err(error) => {
                         // Keep memory and disk consistent so a later restart
                         // does not silently re-enable the service.
                         let _ = self.config.set_auto_mount(id, was_auto);
-                        self.status = format!("已卸载，但关闭自动挂载失败：{error}");
+                        self.status =
+                            t!("status-unmount-auto-off-failed", error = &error.to_string())
+                                .to_string();
                     }
                 }
                 // Wake the supervisor at once so it retires this service
@@ -512,6 +580,7 @@ impl ClientApp {
 
         // The mount process is gone; do not let a stale status file reappear.
         self.poll_mounts();
+        self.settle_until = Some(Instant::now() + SETTLE_REPAINT);
         Ok(())
     }
 
@@ -521,6 +590,9 @@ impl ClientApp {
     /// already started by the logon task is left untouched (the named mutex
     /// makes the second instance a no-op).
     fn ensure_supervisor(&mut self) {
+        if !self.winfsp_available {
+            return;
+        }
         let has_targets = self
             .config
             .profiles
@@ -532,10 +604,43 @@ impl ClientApp {
         match mount::autostart::ensure_running() {
             Ok(started) => {
                 if started {
-                    self.status = "自动挂载守护已启动".into();
+                    self.status = t!("status-supervisor-started").to_string();
                 }
             }
-            Err(error) => self.status = format!("自动挂载守护启动失败：{error}"),
+            Err(error) => self.status = t!("status-supervisor-failed", error = &error).to_string(),
+        }
+    }
+
+    /// The user declined (or dismissed) the WinFsp prompt. Persist the choice
+    /// so we do not nag on every launch, but keep all mount paths disabled.
+    fn decline_winfsp(&mut self) {
+        self.winfsp_prompt = false;
+        self.winfsp_prompt_seen = false;
+        self.config.winfsp_install_declined = true;
+        match config::save(&self.config) {
+            Ok(()) => self.status = t!("status-winfsp-declined").to_string(),
+            Err(error) => {
+                self.status =
+                    t!("status-preferences-save-failed", error = &error.to_string()).to_string()
+            }
+        }
+    }
+
+    /// Start the guided install on the worker thread so the GUI stays alive
+    /// while the MSI is downloaded and applied.
+    fn start_winfsp_install(&mut self) {
+        self.winfsp_prompt = false;
+        self.winfsp_prompt_seen = false;
+        self.config.winfsp_install_declined = false;
+        let _ = config::save(&self.config);
+        self.winfsp_installing = true;
+        self.status = t!("status-winfsp-installing").to_string();
+        match self.worker.as_mut() {
+            Some(worker) => worker.submit(Job::InstallWinFsp),
+            None => {
+                self.winfsp_installing = false;
+                self.status = t!("status-ui-not-ready").to_string();
+            }
         }
     }
 
@@ -568,11 +673,11 @@ impl ClientApp {
             .unwrap_or_default();
         if was_mounted && old_drive.as_deref() != Some(new_drive.as_str()) {
             if let Err(error) = self.unmount_service_for_remount(&saved_id) {
-                self.status = format!("配置已保存，但卸载旧盘符失败：{error}");
+                self.status = t!("status-remount-failed", error = &error).to_string();
                 return true;
             }
             self.mount_service(&saved_id);
-            self.status = format!("已按新盘符 {new_drive} 重新挂载");
+            self.status = t!("status-remounted", drive = &new_drive).to_string();
         } else if self
             .config
             .find_by_id(&saved_id)
@@ -635,7 +740,10 @@ impl ClientApp {
             if status.state == MountState::Failed {
                 self.failures.insert(
                     id.clone(),
-                    status.error.clone().unwrap_or_else(|| "未知错误".into()),
+                    status
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| t!("badge-unknown-error").to_string()),
                 );
             } else {
                 self.failures.remove(id);
@@ -645,14 +753,16 @@ impl ClientApp {
     }
 
     fn poll_mounts_if_due(&mut self) {
-        let due = self
-            .last_scan
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        // While a mount/unmount settles, scan faster so the badge reflects the
+        // child's status file promptly instead of waiting a full second.
+        let settling = is_settling(self.settle_until, Instant::now());
+        let interval = scan_interval(settling);
+        let due = self.last_scan.is_none_or(|at| at.elapsed() >= interval);
         if due {
             self.poll_mounts();
         }
         // Keep the supervisor alive while this GUI is open. Without this,
-        // killing every webdav-client.exe (supervisor included) leaves later
+        // killing every RustWebDavClient.exe (supervisor included) leaves later
         // mounts unwatched until the next logon or GUI restart.
         let check_due = self
             .last_supervisor_check
@@ -680,14 +790,14 @@ impl ClientApp {
 
     fn start_connect(&mut self) {
         if self.form.url.trim().is_empty() {
-            self.status = "请先填写服务器地址".into();
+            self.status = t!("status-url-required").to_string();
             return;
         }
         // Persist first: a successfully entered server must survive a restart
         // even if the connection later fails or the app is closed immediately.
         self.persist_form();
-        self.busy = Some("正在连接…".into());
-        self.status = "正在连接…".into();
+        self.busy = Some(t!("status-connecting").to_string());
+        self.status = t!("status-connecting").to_string();
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::Connect(self.form.clone()));
         }
@@ -697,7 +807,7 @@ impl ClientApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy = Some("正在加载…".into());
+        self.busy = Some(t!("status-loading").to_string());
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::List {
                 client,
@@ -764,7 +874,7 @@ impl ClientApp {
             local.push(&item.name);
         }
         let id = self.worker.as_mut().map(|w| w.next_id()).unwrap_or(0);
-        self.busy = Some(format!("正在下载 {}", item.name));
+        self.busy = Some(t!("status-downloading", name = &item.name).to_string());
         self.progress = Some((0, 0));
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::Download {
@@ -790,7 +900,7 @@ impl ClientApp {
             }
             let id = self.worker.as_mut().map(|w| w.next_id()).unwrap_or(0);
             self.upload_progress_id = id;
-            self.busy = Some(format!("正在上传 {name}"));
+            self.busy = Some(t!("status-uploading", name = &name).to_string());
             self.progress = Some((0, 0));
             if let Some(worker) = &mut self.worker {
                 worker.submit(Job::Upload {
@@ -806,13 +916,13 @@ impl ClientApp {
     fn create_folder(&mut self) {
         let name = self.new_folder_name.trim().trim_matches('/').to_owned();
         if name.is_empty() {
-            self.status = "文件夹名称不能为空".into();
+            self.status = t!("status-folder-name-empty").to_string();
             return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy = Some("正在创建文件夹…".into());
+        self.busy = Some(t!("status-creating-folder").to_string());
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::Mkdir {
                 client,
@@ -825,7 +935,7 @@ impl ClientApp {
 
     fn rename_selected(&mut self) {
         let Some(index) = self.selected_index() else {
-            self.status = "请先选择一个项目".into();
+            self.status = t!("status-select-item").to_string();
             return;
         };
         let Some(item) = self.items.get(index) else {
@@ -842,7 +952,7 @@ impl ClientApp {
         let Some(to) = parent(&item.path).map(|p| join(&p, &name)) else {
             return;
         };
-        self.busy = Some("正在重命名…".into());
+        self.busy = Some(t!("status-renaming").to_string());
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::Rename {
                 client,
@@ -863,7 +973,7 @@ impl ClientApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.busy = Some("正在删除…".into());
+        self.busy = Some(t!("status-deleting").to_string());
         if let Some(worker) = &mut self.worker {
             worker.submit(Job::Delete {
                 client,
@@ -908,7 +1018,7 @@ impl ClientApp {
                         self.view = View::Browser;
                         self.path = "/".into();
                         self.history.clear();
-                        self.status = format!("已连接到 {}", self.form.url);
+                        self.status = t!("status-connected", url = &self.form.url).to_string();
                         self.busy = None;
                         match listing {
                             Some(Ok(items)) => {
@@ -923,7 +1033,7 @@ impl ClientApp {
                         self.busy = None;
                         self.status = error.clone();
                         self.view = View::Edit;
-                        self.pending_error = Some(("连接失败".into(), error));
+                        self.pending_error = Some((t!("dlg-connect-failed").to_string(), error));
                     }
                 },
                 Event::Probed { id, result } => {
@@ -942,13 +1052,36 @@ impl ClientApp {
                         self.reachability.remove(&id);
                     }
                 }
+                Event::WinFspInstalled { result } => {
+                    self.winfsp_installing = false;
+                    match result {
+                        Ok(message) => {
+                            self.winfsp_available = crate::mount::winfsp_install::is_installed();
+                            self.status = message;
+                            if self.winfsp_available {
+                                self.config.winfsp_install_declined = false;
+                                let _ = config::save(&self.config);
+                                self.winfsp_prompt = false;
+                                self.ensure_supervisor();
+                                self.refresh_requested = true;
+                            }
+                        }
+                        Err(error) => {
+                            self.status =
+                                t!("status-winfsp-install-failed", error = &error).to_string();
+                            self.pending_error =
+                                Some((t!("title-winfsp-install-failed").to_string(), error));
+                        }
+                    }
+                }
                 Event::Listed(result) => {
                     self.busy = None;
                     match result {
                         Ok(items) => {
                             self.items = items;
                             self.sort_items();
-                            self.status = format!("{} 个项目", self.items.len());
+                            self.status =
+                                t!("status-items-count", count = self.items.len()).to_string();
                         }
                         Err(error) => self.status = error,
                     }
@@ -957,7 +1090,10 @@ impl ClientApp {
                     self.busy = None;
                     self.progress = None;
                     match result {
-                        Ok(_) => self.status = format!("已保存到 {}", local.display()),
+                        Ok(_) => {
+                            self.status = t!("status-saved-to", path = &local.display().to_string())
+                                .to_string()
+                        }
                         Err(error) => self.status = error,
                     }
                 }
@@ -966,7 +1102,7 @@ impl ClientApp {
                     self.progress = None;
                     match result {
                         Ok(()) => {
-                            self.status = format!("已上传 {name}");
+                            self.status = t!("status-uploaded", name = &name).to_string();
                             self.refresh();
                         }
                         Err(error) => self.status = error,
@@ -995,27 +1131,27 @@ impl ClientApp {
 
     fn menu(&mut self, ui: &mut Ui<'_>) {
         ui.menu_bar().children(|ui| {
-            ui.menu("服务").children(|ui| {
+            ui.menu(t!("menu-services")).children(|ui| {
                 if ui
-                    .menu_item("添加服务…")
+                    .menu_item(t!("menu-add-service"))
                     .shortcut(Shortcut::command('n'))
                     .clicked()
                 {
                     self.new_service();
                 }
-                if ui.menu_item("刷新状态").clicked() {
+                if ui.menu_item(t!("menu-refresh-status")).clicked() {
                     self.refresh_requested = true;
                 }
                 ui.menu_separator();
                 if ui
-                    .menu_item("返回服务列表")
+                    .menu_item(t!("menu-back-to-services"))
                     .disabled(self.view == View::Services)
                     .clicked()
                 {
                     self.back_to_services();
                 }
                 if ui
-                    .menu_item("断开连接")
+                    .menu_item(t!("menu-disconnect"))
                     .disabled(self.client.is_none())
                     .clicked()
                 {
@@ -1023,24 +1159,28 @@ impl ClientApp {
                 }
             });
             if self.client.is_some() && self.view == View::Browser {
-                ui.menu("操作").children(|ui| {
+                ui.menu(t!("menu-actions")).children(|ui| {
                     if ui
-                        .menu_item("刷新")
+                        .menu_item(t!("menu-refresh"))
                         .icon(IconName::Refresh)
                         .shortcut(Shortcut::command('r'))
                         .clicked()
                     {
                         self.refresh();
                     }
-                    if ui.menu_item("上传文件…").clicked() {
+                    if ui.menu_item(t!("menu-upload-file")).clicked() {
                         self.want_upload = true;
                     }
-                    if ui.menu_item("新建文件夹…").icon(IconName::Plus).clicked() {
+                    if ui
+                        .menu_item(t!("menu-new-folder"))
+                        .icon(IconName::Plus)
+                        .clicked()
+                    {
                         self.open_new_folder();
                     }
                     ui.menu_separator();
                     if ui
-                        .menu_item("下载")
+                        .menu_item(t!("menu-download"))
                         .icon(IconName::Download)
                         .disabled(self.selected_index().is_none())
                         .clicked()
@@ -1049,7 +1189,7 @@ impl ClientApp {
                         self.download_target = Some(i);
                     }
                     if ui
-                        .menu_item("重命名…")
+                        .menu_item(t!("menu-rename"))
                         .icon(IconName::Edit)
                         .disabled(self.selected_index().is_none())
                         .clicked()
@@ -1057,7 +1197,7 @@ impl ClientApp {
                         self.open_rename();
                     }
                     if ui
-                        .menu_item("删除")
+                        .menu_item(t!("menu-delete"))
                         .icon(IconName::Trash)
                         .danger()
                         .disabled(self.selected_index().is_none())
@@ -1067,8 +1207,8 @@ impl ClientApp {
                     }
                 });
             }
-            ui.menu("帮助").children(|ui| {
-                if ui.menu_item("关于").clicked() {
+            ui.menu(t!("menu-help")).children(|ui| {
+                if ui.menu_item(t!("menu-about")).clicked() {
                     ui.open_dialog("about");
                 }
             });
@@ -1091,7 +1231,7 @@ impl ClientApp {
         self.path = "/".into();
         self.history.clear();
         self.selected = None;
-        self.status = "已断开连接".into();
+        self.status = t!("status-disconnected").to_string();
     }
 
     fn open_new_folder(&mut self) {
@@ -1109,13 +1249,14 @@ impl ClientApp {
     /// Main view: one row per saved WebDAV service.
     fn services_view(&mut self, ui: &mut Ui<'_>) {
         let rows = self.build_rows();
+        let winfsp_available = self.winfsp_available;
         let mounted = rows
             .iter()
             .filter(|row| matches!(row.mount, ServiceStatus::Mounted))
             .count();
         let last_scan = match self.last_scan {
-            Some(at) => format!("{} 秒前", at.elapsed().as_secs()),
-            None => "尚未扫描".into(),
+            Some(at) => t!("status-scan-seconds-ago", seconds = at.elapsed().as_secs()).to_string(),
+            None => t!("status-never-scanned").to_string(),
         };
 
         // Persisted switch state: startup reads the config and never touches
@@ -1123,42 +1264,58 @@ impl ClientApp {
         let mut autostart_enabled = self.config.autostart_enabled;
         ui.column().fill().p(16).gap(12).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.title("WebDAV 服务");
+                ui.title(t!("svc-title"));
                 ui.spacer();
-                ui.switch(&mut autostart_enabled, "开机挂载")
-                    .tooltip("开启后注册登录自动挂载；关闭则删除自启任务/启动项");
+                ui.switch(&mut autostart_enabled, t!("svc-boot-mount"))
+                    .disabled(!winfsp_available)
+                    .tooltip(if winfsp_available {
+                        t!("svc-boot-mount-tooltip")
+                    } else {
+                        t!("svc-winfsp-unavailable-tooltip")
+                    });
                 if ui
-                    .button("刷新状态")
+                    .button(t!("menu-refresh-status"))
                     .icon(IconName::Refresh)
                     .outline()
                     .small()
-                    .tooltip("重新扫描所有服务的挂载状态与服务器可达性")
+                    .tooltip(t!("svc-refresh-tooltip"))
                     .clicked()
                 {
                     self.refresh_requested = true;
                 }
                 if ui
-                    .button("添加服务")
+                    .button(t!("svc-add"))
                     .icon(IconName::Plus)
                     .primary()
                     .small()
-                    .tooltip("新增一个 WebDAV 服务配置")
+                    .tooltip(t!("svc-add-tooltip"))
                     .clicked()
                 {
                     self.new_service();
+                }
+                if !winfsp_available
+                    && ui
+                        .button(t!("svc-install-winfsp"))
+                        .icon(IconName::Cloud)
+                        .outline()
+                        .small()
+                        .tooltip(t!("svc-install-winfsp-tooltip"))
+                        .clicked()
+                {
+                    self.winfsp_prompt = true;
+                    self.winfsp_prompt_seen = false;
                 }
             });
 
             if rows.is_empty() {
                 ui.column().fill().center().gap(12).children(|ui| {
                     ui.icon(IconName::Cloud);
-                    ui.title("还没有 WebDAV 服务");
-                    ui.text("添加一个服务后，可在这里浏览文件并挂载为网络磁盘。")
-                        .muted();
+                    ui.title(t!("svc-empty-title"));
+                    ui.text(t!("svc-empty-hint")).muted();
                     if ui
-                        .button("添加第一个 WebDAV 服务")
+                        .button(t!("svc-add-first"))
                         .primary()
-                        .tooltip("新增一个 WebDAV 服务配置")
+                        .tooltip(t!("svc-add-tooltip"))
                         .clicked()
                     {
                         self.new_service();
@@ -1216,15 +1373,20 @@ impl ClientApp {
                                     });
                                     ui.separator();
                                     ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                        ui.switch(&mut toggles[i], "自动挂载")
-                                            .tooltip("开机/启动程序时自动挂载此服务");
+                                        ui.switch(&mut toggles[i], t!("svc-auto-mount"))
+                                            .disabled(!winfsp_available)
+                                            .tooltip(if winfsp_available {
+                                                t!("svc-auto-mount-tooltip")
+                                            } else {
+                                                t!("svc-winfsp-unavailable-tooltip")
+                                            });
                                         ui.spacer();
                                         if ui
-                                            .button("配置")
+                                            .button(t!("svc-configure"))
                                             .small()
                                             .outline()
                                             .icon(IconName::Gear)
-                                            .tooltip("编辑此服务的连接与挂载配置")
+                                            .tooltip(t!("svc-configure-tooltip"))
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Edit));
@@ -1232,11 +1394,11 @@ impl ClientApp {
                                     });
                                     ui.flow().w_fill().gap(4).children(|ui| {
                                         if ui
-                                            .button("浏览")
+                                            .button(t!("svc-browse"))
                                             .small()
                                             .outline()
                                             .icon(IconName::Folder)
-                                            .tooltip("打开文件浏览器浏览此服务的远端文件")
+                                            .tooltip(t!("svc-browse-tooltip"))
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Browse));
@@ -1246,32 +1408,37 @@ impl ClientApp {
                                             ServiceStatus::Mounted | ServiceStatus::Starting
                                         ) {
                                             if ui
-                                                .button("卸载")
+                                                .button(t!("svc-unmount"))
                                                 .small()
                                                 .outline()
                                                 .icon(IconName::Unlink)
-                                                .tooltip("终止挂载进程，卸载此网络磁盘")
+                                                .tooltip(t!("svc-unmount-tooltip"))
                                                 .clicked()
                                             {
                                                 action = Some((i, RowAction::Unmount));
                                             }
                                         } else if ui
-                                            .button("挂载")
+                                            .button(t!("svc-mount"))
                                             .small()
                                             .outline()
                                             .icon(IconName::Link)
-                                            .tooltip("将此服务挂载为网络磁盘")
+                                            .disabled(!winfsp_available)
+                                            .tooltip(if winfsp_available {
+                                                t!("svc-mount-tooltip")
+                                            } else {
+                                                t!("svc-mount-no-winfsp-tooltip")
+                                            })
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Mount));
                                         }
                                         if ui
-                                            .button("删除")
+                                            .button(t!("svc-delete"))
                                             .small()
                                             .ghost()
                                             .danger()
                                             .icon(IconName::Trash)
-                                            .tooltip("删除此服务（若已挂载会先卸载）")
+                                            .tooltip(t!("svc-delete-tooltip"))
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Delete));
@@ -1296,6 +1463,9 @@ impl ClientApp {
                     if toggles[i] == service.auto_mount {
                         continue;
                     }
+                    if toggles[i] && !winfsp_available {
+                        continue;
+                    }
                     let was_auto = self
                         .config
                         .find_by_id(&service.id)
@@ -1303,7 +1473,8 @@ impl ClientApp {
                     if self.config.set_auto_mount(&service.id, toggles[i]) {
                         match config::save(&self.config) {
                             Ok(()) => {
-                                self.status = format!("已更新 “{}” 的自动挂载", service.name);
+                                self.status = t!("status-auto-mount-updated", name = &service.name)
+                                    .to_string();
                                 any_toggle_changed = true;
                                 any_toggle_enabled |= toggles[i];
                                 if !toggles[i] {
@@ -1313,7 +1484,9 @@ impl ClientApp {
                             }
                             Err(error) => {
                                 let _ = self.config.set_auto_mount(&service.id, was_auto);
-                                self.status = format!("保存自动挂载失败：{error}");
+                                self.status =
+                                    t!("status-auto-mount-save-failed", error = &error.to_string())
+                                        .to_string();
                             }
                         }
                     }
@@ -1339,7 +1512,8 @@ impl ClientApp {
                         RowAction::Mount => self.mount_service(&id),
                         RowAction::Unmount => {
                             if let Err(error) = self.unmount_service(&id) {
-                                self.status = format!("卸载失败：{error}");
+                                self.status =
+                                    t!("status-unmount-failed", error = &error).to_string();
                             }
                         }
                         RowAction::Delete => self.pending_delete_profile = Some(id),
@@ -1348,10 +1522,11 @@ impl ClientApp {
             }
 
             ui.card().gap(8).children(|ui| {
-                ui.text(format_args!(
-                    "{} 个服务 · {} 个已挂载 · 上次状态扫描：{last_scan}",
-                    rows.len(),
-                    mounted
+                ui.text(t!(
+                    "status-footer",
+                    count = rows.len(),
+                    mounted = mounted,
+                    scan = &last_scan
                 ))
                 .muted()
                 .text_sm();
@@ -1391,18 +1566,21 @@ impl ClientApp {
                         // stays in the log / dialog, not in the status line.
                         Ok(()) => {
                             self.status = if enabled {
-                                "开机自动挂载---启用"
+                                t!("status-autostart-enabled").to_string()
                             } else {
-                                "开机自动挂载---取消"
+                                t!("status-autostart-disabled").to_string()
                             }
-                            .into()
                         }
                         Err(error) => {
-                            self.status = format!("保存开关状态失败：{error}");
+                            self.status =
+                                t!("status-autostart-save-failed", error = &error.to_string())
+                                    .to_string();
                         }
                     }
                 }
-                Err(error) => self.status = format!("开机自动挂载失败：{error}"),
+                Err(error) => {
+                    self.status = t!("status-autostart-failed", error = &error).to_string()
+                }
             }
         }
     }
@@ -1411,16 +1589,15 @@ impl ClientApp {
         ui.column().fill().center().p(32).gap(16).children(|ui| {
             ui.card().w(480).p(28).children(|ui| {
                 ui.title(if self.profile_index == usize::MAX {
-                    "添加 WebDAV 服务"
+                    t!("form-title-add")
                 } else {
-                    "配置 WebDAV 服务"
+                    t!("form-title-edit")
                 });
-                ui.text("保存服务后可从列表浏览文件或挂载为网络磁盘")
-                    .muted();
+                ui.text(t!("form-hint")).muted();
                 ui.separator();
 
                 ui.form().children(|ui| {
-                    ui.field("服务器地址").children(|ui| {
+                    ui.field(t!("form-field-url")).children(|ui| {
                         let submitted = ui
                             .text_input(&mut self.form.url)
                             .placeholder("https://dav.example.com/")
@@ -1431,15 +1608,15 @@ impl ClientApp {
                         }
                     });
 
-                    ui.field("认证方式").children(|ui| {
-                        ui.select(&mut self.form.auth, &AuthKind::ALL).w_fill();
+                    ui.field(t!("form-field-auth")).children(|ui| {
+                        ui.select(&mut self.form.auth, &AuthKind::all()).w_fill();
                     });
 
                     if self.form.auth == AuthKind::Basic {
-                        ui.field("用户名").children(|ui| {
+                        ui.field(t!("form-field-username")).children(|ui| {
                             ui.text_input(&mut self.form.username).w_fill();
                         });
-                        ui.field("密码").children(|ui| {
+                        ui.field(t!("form-field-password")).children(|ui| {
                             ui.text_input(&mut self.form.password).password().w_fill();
                         });
                     } else if self.form.auth == AuthKind::Bearer {
@@ -1448,69 +1625,67 @@ impl ClientApp {
                         });
                     }
 
-                    ui.field("服务名称").children(|ui| {
+                    ui.field(t!("form-field-name")).children(|ui| {
                         ui.text_input(&mut self.form.name)
-                            .placeholder("可选，便于下次识别")
+                            .placeholder(t!("form-placeholder-name"))
                             .w_fill();
                     });
 
-                    ui.field("网络磁盘盘符").children(|ui| {
+                    ui.field(t!("form-field-drive")).children(|ui| {
                         let choices: Vec<(usize, String)> =
                             self.drive_choices.iter().cloned().enumerate().collect();
                         if choices.is_empty() {
-                            ui.text("无可用盘符").muted();
+                            ui.text(t!("form-no-drive")).muted();
                         } else {
                             ui.select(&mut self.drive_choice_index, &choices).w_fill();
                         }
                     });
                 });
 
-                ui.switch(&mut self.form.auto_mount, "启动程序时自动挂载为网络磁盘")
-                    .tooltip("保存后立即挂载，并在下次启动程序时自动挂载");
-                ui.text("勾选后保存即刻挂载，下次启动程序时也会自动挂载。")
-                    .muted()
-                    .text_sm();
+                ui.switch(&mut self.form.auto_mount, t!("form-switch-auto-mount"))
+                    .tooltip(t!("form-switch-auto-mount-tooltip"));
+                ui.text(t!("form-hint-auto-mount")).muted().text_sm();
                 ui.checkbox(
                     &mut self.form.accept_invalid_certs,
-                    "允许不受信任的 TLS 证书（仅用于测试环境）",
+                    t!("form-checkbox-invalid-certs"),
                 );
 
                 ui.separator();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
                     if ui
-                        .button("取消")
+                        .button(t!("common-cancel"))
                         .outline()
-                        .tooltip("放弃修改并返回服务列表")
+                        .tooltip(t!("dlg-cancel-edit-tooltip"))
                         .clicked()
                     {
                         self.back_to_services();
                     }
                     if ui
-                        .button("保存")
+                        .button(t!("common-save"))
                         .outline()
-                        .tooltip("保存配置并返回服务列表")
+                        .tooltip(t!("dlg-save-tooltip"))
                         .clicked()
                         && self.save_service()
                     {
                         self.back_to_services();
                     }
                     if ui
-                        .button("保存并浏览")
+                        .button(t!("dlg-save-browse"))
                         .primary()
-                        .tooltip("保存配置并立即连接浏览此服务")
+                        .tooltip(t!("dlg-save-browse-tooltip"))
                         .clicked()
                     {
                         self.start_connect();
                     }
                 });
 
-                if self.status != "准备就绪" && self.status != "已断开连接" {
+                if self.status != t!("status-ready").to_string()
+                    && self.status != t!("status-disconnected").to_string()
+                {
                     ui.text(&self.status).muted().text_sm();
                 }
             });
-            ui.text("提示：地址应指向 WebDAV 集合目录，通常以 / 结尾。")
-                .muted()
-                .text_sm();
+            ui.text(t!("form-url-hint")).muted().text_sm();
         });
     }
 
@@ -1520,46 +1695,46 @@ impl ClientApp {
             .as_deref()
             .and_then(|id| self.config.find_by_id(id))
             .map(|profile| profile.display_name().to_owned())
-            .unwrap_or_else(|| "WebDAV 文件".into());
+            .unwrap_or_else(|| t!("browse-title-fallback").to_string());
         ui.column().fill().p(16).gap(12).children(|ui| {
             // Toolbar
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
-                    .button("服务列表")
+                    .button(t!("browse-services"))
                     .outline()
                     .small()
-                    .tooltip("返回服务列表")
+                    .tooltip(t!("browse-services-tooltip"))
                     .clicked()
                 {
                     self.back_to_services();
                 }
                 ui.text(&browser_title).truncate();
                 if ui
-                    .button("返回")
+                    .button(t!("browse-back"))
                     .outline()
                     .small()
                     .disabled(self.history.is_empty())
-                    .tooltip("返回上一次浏览的目录")
+                    .tooltip(t!("browse-back-tooltip"))
                     .clicked()
                 {
                     self.go_back();
                 }
                 if ui
-                    .button("上级")
+                    .button(t!("browse-up"))
                     .outline()
                     .small()
                     .disabled(self.path == "/")
-                    .tooltip("返回上一级目录")
+                    .tooltip(t!("browse-up-tooltip"))
                     .clicked()
                 {
                     self.go_up();
                 }
                 if ui
-                    .button("刷新")
+                    .button(t!("menu-refresh"))
                     .icon(IconName::Refresh)
                     .outline()
                     .small()
-                    .tooltip("重新加载当前目录")
+                    .tooltip(t!("browse-refresh-tooltip"))
                     .clicked()
                 {
                     self.refresh();
@@ -1567,21 +1742,21 @@ impl ClientApp {
                 ui.text(&self.path).mono().truncate();
                 ui.spacer();
                 if ui
-                    .button("上传")
+                    .button(t!("browse-upload"))
                     .icon(IconName::File)
                     .outline()
                     .small()
-                    .tooltip("选择本地文件上传到当前目录")
+                    .tooltip(t!("browse-upload-tooltip"))
                     .clicked()
                 {
                     self.want_upload = true;
                 }
                 if ui
-                    .button("新建文件夹")
+                    .button(t!("browse-new-folder"))
                     .icon(IconName::Plus)
                     .primary()
                     .small()
-                    .tooltip("在当前目录创建新文件夹")
+                    .tooltip(t!("browse-new-folder-tooltip"))
                     .clicked()
                 {
                     self.open_new_folder();
@@ -1592,19 +1767,26 @@ impl ClientApp {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut self.filter)
                     .icon(IconName::Search)
-                    .placeholder("筛选当前目录…")
+                    .placeholder(t!("browse-filter-placeholder"))
                     .w(240);
                 ui.spacer();
                 let count = self.items.len();
-                ui.text(format_args!("{count} 个项目")).muted().text_sm();
+                ui.text(t!("status-items-count", count = count))
+                    .muted()
+                    .text_sm();
             });
 
-            // File table
+            // File table. `TableColumn` borrows its title, so keep the
+            // rendered strings alive for the lifetime of `columns`.
+            let col_name = t!("browse-col-name").to_string();
+            let col_type = t!("browse-col-type").to_string();
+            let col_size = t!("browse-col-size").to_string();
+            let col_modified = t!("browse-col-modified").to_string();
             let columns = [
-                TableColumn::new("名称").sortable(),
-                TableColumn::new("类型").w(96),
-                TableColumn::new("大小").w(100).align(Align::End),
-                TableColumn::new("修改时间").w(180),
+                TableColumn::new(&col_name).sortable(),
+                TableColumn::new(&col_type).w(96),
+                TableColumn::new(&col_size).w(100).align(Align::End),
+                TableColumn::new(&col_modified).w(180),
             ];
             let visible: Vec<usize> = (0..self.items.len())
                 .filter(|&i| {
@@ -1633,8 +1815,12 @@ impl ClientApp {
                             ui.text(&item.name).truncate();
                         });
                     });
-                    row.text(if item.is_dir { "文件夹" } else { "文件" })
-                        .muted();
+                    row.text(if item.is_dir {
+                        t!("browse-folder")
+                    } else {
+                        t!("browse-file")
+                    })
+                    .muted();
                     row.text(format_size(item.size))
                         .mono()
                         .text_align(Align::End);
@@ -1654,7 +1840,7 @@ impl ClientApp {
             let table_response = table.response();
             ui.context_menu(&table_response).children(|ui| {
                 if ui
-                    .menu_item("打开")
+                    .menu_item(t!("menu-open"))
                     .icon(IconName::Folder)
                     .disabled(self.selected_index().is_none())
                     .clicked()
@@ -1663,7 +1849,7 @@ impl ClientApp {
                     self.activate(i);
                 }
                 if ui
-                    .menu_item("下载")
+                    .menu_item(t!("menu-download"))
                     .icon(IconName::Download)
                     .disabled(self.selected_index().is_none())
                     .clicked()
@@ -1673,7 +1859,7 @@ impl ClientApp {
                 }
                 ui.menu_separator();
                 if ui
-                    .menu_item("重命名…")
+                    .menu_item(t!("menu-rename"))
                     .icon(IconName::Edit)
                     .disabled(self.selected_index().is_none())
                     .clicked()
@@ -1681,7 +1867,7 @@ impl ClientApp {
                     self.open_rename();
                 }
                 if ui
-                    .menu_item("删除")
+                    .menu_item(t!("menu-delete"))
                     .icon(IconName::Trash)
                     .danger()
                     .disabled(self.selected_index().is_none())
@@ -1708,12 +1894,13 @@ impl ClientApp {
                 }
                 ui.spacer();
                 if let Some(item) = self.selected_item() {
-                    let kind = item.content_type.as_deref().unwrap_or(if item.is_dir {
-                        "文件夹"
+                    let fallback = if item.is_dir {
+                        t!("browse-folder").to_string()
                     } else {
-                        "文件"
-                    });
-                    ui.text(format_args!("已选择：{} · {kind}", item.name))
+                        t!("browse-file").to_string()
+                    };
+                    let kind = item.content_type.as_deref().unwrap_or(&fallback);
+                    ui.text(t!("browse-selected", name = &item.name, kind = kind))
                         .muted()
                         .text_sm();
                 }
@@ -1722,12 +1909,50 @@ impl ClientApp {
     }
 
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
+        if self.winfsp_prompt {
+            ui.open_dialog("winfsp_setup");
+            let installing = self.winfsp_installing;
+            let shown = ui
+                .dialog("winfsp_setup")
+                .title(t!("dlg-winfsp-title"))
+                .children(|ui| {
+                    ui.text(t!("dlg-winfsp-body"));
+                    ui.text(t!("dlg-winfsp-body2")).muted();
+                    if installing {
+                        ui.text(t!("dlg-winfsp-installing")).muted();
+                    }
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button(t!("dlg-winfsp-later")).outline().clicked() {
+                            self.decline_winfsp();
+                            ui.close_dialog("winfsp_setup");
+                        }
+                        if ui
+                            .button(t!("dlg-winfsp-install"))
+                            .primary()
+                            .disabled(installing)
+                            .clicked()
+                        {
+                            self.start_winfsp_install();
+                            ui.close_dialog("winfsp_setup");
+                        }
+                    });
+                })
+                .is_some();
+            // A dismissal via Esc/scrim is also a choice: otherwise the dialog
+            // would reopen on every frame and trap the user.
+            if shown {
+                self.winfsp_prompt_seen = true;
+            } else if self.winfsp_prompt_seen {
+                self.decline_winfsp();
+            }
+        }
+
         if let Some((title, message)) = self.pending_error.clone() {
             ui.open_dialog("error");
             if ui
                 .alert_dialog("error", title)
                 .description(message)
-                .confirm("知道了")
+                .confirm(t!("common-got-it"))
                 .danger()
                 .confirmed()
             {
@@ -1735,9 +1960,10 @@ impl ClientApp {
             }
         }
 
-        if ui.alert_dialog("about", "WebDAV Client")
-            .description("基于 Rust 与 cpui 构建的轻量级 WebDAV 桌面客户端，支持将 WebDAV 服务挂载为网络磁盘。")
-            .confirm("知道了")
+        if ui
+            .alert_dialog("about", "RustWebDavClient")
+            .description(t!("dlg-about-description"))
+            .confirm(t!("common-got-it"))
             .confirmed()
         {
             // Dialog closes itself after confirmation.
@@ -1751,25 +1977,23 @@ impl ClientApp {
                 .unwrap_or_default();
             ui.open_dialog("delete_service");
             ui.dialog("delete_service")
-                .title("删除服务")
+                .title(t!("dlg-delete-service-title"))
                 .children(|ui| {
-                    ui.text(format_args!(
-                        "确定要删除 “{name}” 吗？此服务的连接配置将被移除。"
-                    ));
+                    ui.text(t!("dlg-delete-service-body", name = &name));
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
                         if ui
-                            .button("取消")
+                            .button(t!("common-cancel"))
                             .outline()
-                            .tooltip("取消删除并关闭")
+                            .tooltip(t!("dlg-cancel-delete-tooltip"))
                             .clicked()
                         {
                             ui.close_dialog("delete_service");
                             self.pending_delete_profile = None;
                         }
                         if ui
-                            .button("删除")
+                            .button(t!("common-delete"))
                             .danger()
-                            .tooltip("确认删除此服务配置")
+                            .tooltip(t!("dlg-confirm-delete-service-tooltip"))
                             .clicked()
                         {
                             self.remove_service(&id);
@@ -1787,10 +2011,10 @@ impl ClientApp {
                 .map(|item| item.name.clone())
                 .unwrap_or_default();
             if ui
-                .alert_dialog("delete", "确认删除")
-                .description(format_args!("确定要删除 “{name}” 吗？此操作不可撤销。"))
-                .cancel("取消")
-                .confirm("删除")
+                .alert_dialog("delete", t!("dlg-delete-file-title"))
+                .description(t!("dlg-delete-file-body", name = &name))
+                .cancel(t!("common-cancel"))
+                .confirm(t!("common-delete"))
                 .danger()
                 .confirmed()
             {
@@ -1800,58 +2024,62 @@ impl ClientApp {
 
         if self.dialog == Dialog::NewFolder {
             ui.open_dialog("new_folder");
-            ui.dialog("new_folder").title("新建文件夹").children(|ui| {
-                ui.text_input(&mut self.new_folder_name)
-                    .placeholder("文件夹名称")
-                    .autofocus();
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    let cancel = ui
-                        .button("取消")
-                        .outline()
-                        .tooltip("取消创建并关闭")
-                        .clicked();
-                    let create = ui
-                        .button("创建")
-                        .primary()
-                        .tooltip("在当前目录创建该文件夹")
-                        .clicked();
-                    if cancel {
-                        ui.close_dialog("new_folder");
-                        self.dialog = Dialog::None;
-                    }
-                    if create {
-                        self.create_folder();
-                        ui.close_dialog("new_folder");
-                    }
+            ui.dialog("new_folder")
+                .title(t!("dlg-new-folder-title"))
+                .children(|ui| {
+                    ui.text_input(&mut self.new_folder_name)
+                        .placeholder(t!("dlg-folder-name-placeholder"))
+                        .autofocus();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        let cancel = ui
+                            .button(t!("common-cancel"))
+                            .outline()
+                            .tooltip(t!("dlg-cancel-create-tooltip"))
+                            .clicked();
+                        let create = ui
+                            .button(t!("common-create"))
+                            .primary()
+                            .tooltip(t!("dlg-create-tooltip"))
+                            .clicked();
+                        if cancel {
+                            ui.close_dialog("new_folder");
+                            self.dialog = Dialog::None;
+                        }
+                        if create {
+                            self.create_folder();
+                            ui.close_dialog("new_folder");
+                        }
+                    });
                 });
-            });
         }
 
         if self.dialog == Dialog::Rename {
             ui.open_dialog("rename");
-            ui.dialog("rename").title("重命名").children(|ui| {
-                ui.text_input(&mut self.rename_name).autofocus();
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    let cancel = ui
-                        .button("取消")
-                        .outline()
-                        .tooltip("取消重命名并关闭")
-                        .clicked();
-                    let save = ui
-                        .button("保存")
-                        .primary()
-                        .tooltip("确认使用新名称")
-                        .clicked();
-                    if cancel {
-                        ui.close_dialog("rename");
-                        self.dialog = Dialog::None;
-                    }
-                    if save {
-                        self.rename_selected();
-                        ui.close_dialog("rename");
-                    }
+            ui.dialog("rename")
+                .title(t!("dlg-rename-title"))
+                .children(|ui| {
+                    ui.text_input(&mut self.rename_name).autofocus();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        let cancel = ui
+                            .button(t!("common-cancel"))
+                            .outline()
+                            .tooltip(t!("dlg-cancel-rename-tooltip"))
+                            .clicked();
+                        let save = ui
+                            .button(t!("common-save"))
+                            .primary()
+                            .tooltip(t!("dlg-confirm-rename-tooltip"))
+                            .clicked();
+                        if cancel {
+                            ui.close_dialog("rename");
+                            self.dialog = Dialog::None;
+                        }
+                        if save {
+                            self.rename_selected();
+                            ui.close_dialog("rename");
+                        }
+                    });
                 });
-            });
         }
 
         // Asynchronous system file dialogs.
@@ -1943,6 +2171,14 @@ impl App for ClientApp {
             View::Browser => self.browser_view(ui),
         }
         self.dialogs(ui);
+
+        // A mount/unmount runs in a child process that writes its status file
+        // asynchronously, and cpui only redraws on an event. Keep requesting
+        // repaints for a short window so the badge updates on its own instead
+        // of staying stale until the next mouse click.
+        if is_settling(self.settle_until, Instant::now()) {
+            ui.request_repaint();
+        }
     }
 }
 
@@ -1951,7 +2187,7 @@ fn suggest_name(url: &str) -> String {
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
         .filter(|host| !host.is_empty())
-        .unwrap_or_else(|| "未命名连接".into())
+        .unwrap_or_else(|| t!("common-unnamed-connection").to_string())
 }
 
 fn format_size(size: Option<u64>) -> String {
@@ -1978,11 +2214,35 @@ fn format_size(size: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::{Duration, Instant};
 
-    use super::{ClientApp, ProbeOutcome, ServiceRow, ServiceStatus, View, probe_targets};
+    use super::{
+        ClientApp, ProbeOutcome, SETTLE_REPAINT, ServiceRow, ServiceStatus, View, is_settling,
+        probe_targets, scan_interval,
+    };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
     use crate::webdav::{ConnectionProfile, ErrorCategory};
+
+    #[test]
+    fn settle_window_is_active_only_before_deadline() {
+        let now = Instant::now();
+        assert!(!is_settling(None, now));
+        assert!(is_settling(Some(now + SETTLE_REPAINT), now));
+        assert!(is_settling(
+            Some(now + SETTLE_REPAINT),
+            now + SETTLE_REPAINT / 2
+        ));
+        assert!(!is_settling(Some(now), now));
+        assert!(!is_settling(Some(now - Duration::from_secs(1)), now));
+    }
+
+    #[test]
+    fn settling_scans_faster_than_idle() {
+        assert!(scan_interval(true) < scan_interval(false));
+        assert_eq!(scan_interval(true), Duration::from_millis(200));
+        assert_eq!(scan_interval(false), Duration::from_secs(1));
+    }
 
     fn mount(status: MountState) -> MountStatus {
         MountStatus {
@@ -1995,6 +2255,7 @@ mod tests {
             } else {
                 None
             },
+            category: None,
             heartbeat: 1_000,
             started_at: 999,
         }
@@ -2032,6 +2293,7 @@ mod tests {
 
     #[test]
     fn opted_out_service_without_probe_shows_unmounted() {
+        crate::i18n::install();
         let row = ServiceRow {
             id: "svc_b".into(),
             name: "B".into(),
@@ -2050,6 +2312,7 @@ mod tests {
 
     #[test]
     fn status_badge_follows_mount_state() {
+        crate::i18n::install();
         let reachable = Some(ProbeOutcome::Reachable);
         assert_eq!(
             ServiceStatus::from_mount(None).label(reachable.as_ref()),
@@ -2074,6 +2337,7 @@ mod tests {
 
     #[test]
     fn probe_badge_distinguishes_auth_from_network_failure() {
+        crate::i18n::install();
         let status = ServiceStatus::from_mount(None);
         let auth = Some(ProbeOutcome::Failed {
             category: ErrorCategory::Authentication,
@@ -2098,6 +2362,10 @@ mod tests {
     /// Render a real frame into memory: this exercises the cards, switch,
     /// badges and row buttons without a visible window.
     fn render_frame(app: &mut ClientApp) {
+        // UI tests render the enabled state regardless of whether the test
+        // machine happens to have the WinFsp driver installed.
+        app.winfsp_available = true;
+        app.winfsp_prompt = false;
         let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).expect("offscreen target");
         let mut ctx = cpui::Context::new(cpui::Theme::light());
         ctx.frame(&mut target, app);
@@ -2221,6 +2489,24 @@ mod tests {
             "status was {}",
             app.status
         );
+    }
+
+    #[test]
+    fn missing_winfsp_disables_mount_and_supervisor() {
+        let mut app = app_with_drives(&["Z:"]);
+        app.winfsp_available = false;
+        app.config.set_auto_mount("svc_0", true);
+
+        app.mount_service("svc_0");
+        assert!(app.status.contains("WinFsp"), "status was {}", app.status);
+        assert!(
+            app.mount_states.is_empty(),
+            "no mount process may be started"
+        );
+
+        app.status.clear();
+        app.ensure_supervisor();
+        assert!(app.status.is_empty(), "supervisor must not be started");
     }
 
     #[test]

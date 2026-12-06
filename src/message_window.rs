@@ -12,7 +12,7 @@
 //! component, colors and radius come from the same theme, so it reads as part
 //! of the same application.
 
-use cpui::{App, Appearance, Options, Ui};
+use cpui::{App, Appearance, Options, Ui, t};
 
 /// Which presentation to use for the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +81,9 @@ impl App for MessageApp {
             .children(|ui| {
                 ui.text(message);
                 let clicked = if kind == MessageKind::Error {
-                    ui.button("知道了").danger().clicked()
+                    ui.button(t!("common-got-it")).danger().clicked()
                 } else {
-                    ui.button("知道了").primary().clicked()
+                    ui.button(t!("common-got-it")).primary().clicked()
                 };
                 if clicked {
                     ui.close_window();

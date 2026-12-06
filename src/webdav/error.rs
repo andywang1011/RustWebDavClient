@@ -1,5 +1,8 @@
 use std::fmt;
 
+use cpui::t;
+use serde::{Deserialize, Serialize};
+
 /// A failure from a WebDAV operation, with enough context for a user-facing message.
 #[derive(Debug)]
 pub enum DavError {
@@ -28,12 +31,21 @@ impl fmt::Display for DavError {
                 status,
                 method,
                 detail,
-            } => write!(f, "{method} 失败：HTTP {status} {detail}"),
-            DavError::Transport(e) => write!(f, "网络连接失败：{e}"),
-            DavError::Xml(e) => write!(f, "服务器返回的 XML 无法解析：{e}"),
-            DavError::InvalidUrl(e) => write!(f, "地址无效：{e}"),
-            DavError::Io(e) => write!(f, "本地文件操作失败：{e}"),
-            DavError::Protocol(e) => write!(f, "服务器响应不符合 WebDAV 规范：{e}"),
+            } => write!(
+                f,
+                "{}",
+                t!(
+                    "dav-http-failed",
+                    method = *method,
+                    status = *status,
+                    detail = detail
+                )
+            ),
+            DavError::Transport(e) => write!(f, "{}", t!("dav-network-failed", error = e)),
+            DavError::Xml(e) => write!(f, "{}", t!("dav-xml-failed", error = e)),
+            DavError::InvalidUrl(e) => write!(f, "{}", t!("dav-invalid-url", error = e)),
+            DavError::Io(e) => write!(f, "{}", t!("dav-io-failed", error = e)),
+            DavError::Protocol(e) => write!(f, "{}", t!("dav-protocol-failed", error = e)),
         }
     }
 }
@@ -41,7 +53,8 @@ impl fmt::Display for DavError {
 /// A coarse, user-facing reason for a failed operation. Keeps the full
 /// `DavError` available for logs while letting the UI say something precise
 /// (for example "wrong password" instead of "server unreachable").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ErrorCategory {
     /// 401 / 403 — credentials were rejected by the server.
     Authentication,
@@ -53,11 +66,11 @@ pub enum ErrorCategory {
 
 impl ErrorCategory {
     /// A short label suitable for a service card badge.
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Authentication => "用户名或密码错误",
-            Self::Network => "服务器不可达",
-            Self::Other => "连接失败",
+            Self::Authentication => t!("badge-auth-failed").to_string(),
+            Self::Network => t!("badge-network-failed").to_string(),
+            Self::Other => t!("badge-connection-failed").to_string(),
         }
     }
 }
@@ -116,6 +129,7 @@ mod tests {
 
     #[test]
     fn auth_statuses_are_classified_as_authentication() {
+        crate::i18n::install();
         for status in [401, 403] {
             let error = DavError::Http {
                 status,
@@ -129,13 +143,16 @@ mod tests {
 
     #[test]
     fn transport_failures_are_classified_as_network() {
+        crate::i18n::install();
         let error = DavError::Transport("connection refused".into());
         assert_eq!(error.category(), ErrorCategory::Network);
         assert_eq!(error.category().label(), "服务器不可达");
+        assert_eq!(error.to_string(), "网络连接失败：connection refused");
     }
 
     #[test]
     fn other_statuses_are_not_mistaken_for_auth_or_network() {
+        crate::i18n::install();
         let error = DavError::Http {
             status: 500,
             method: "PROPFIND",

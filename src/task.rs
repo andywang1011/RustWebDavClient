@@ -12,6 +12,8 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
+use cpui::t;
+
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -25,8 +27,12 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, PCWSTR};
 
-pub const TASK_NAME: &str = "WebDAV Client AutoMount";
-const RUN_VALUE: &str = "WebDAVClientAutoMount";
+pub const TASK_NAME: &str = "RustWebDavClient AutoMount";
+/// Old identity kept only so renaming the product does not leave a second
+/// logon entry behind after upgrade.
+const LEGACY_TASK_NAME: &str = "WebDAV Client AutoMount";
+const RUN_VALUE: &str = "RustWebDavClientAutoMount";
+const LEGACY_RUN_VALUE: &str = "WebDAVClientAutoMount";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Escape the five XML predefined entities so an exe path containing `&`,
@@ -66,7 +72,7 @@ fn task_xml(exe: &str, user: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
-<RegistrationInfo><Description>WebDAV Client auto-mount on logon</Description></RegistrationInfo>\
+<RegistrationInfo><Description>RustWebDavClient auto-mount on logon</Description></RegistrationInfo>\
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{}</UserId></LogonTrigger></Triggers>\
 <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>\
 <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\
@@ -117,7 +123,7 @@ unsafe fn register_via_com(xml: &str) -> Result<(), String> {
 }
 
 /// Delete the task through COM. Caller owns COM init.
-unsafe fn delete_via_com() -> Result<(), String> {
+unsafe fn delete_via_com(name: &str) -> Result<(), String> {
     let service: ITaskService = unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_ALL) }
         .map_err(|error| format!("{error}"))?;
     let empty = VARIANT::default();
@@ -129,7 +135,7 @@ unsafe fn delete_via_com() -> Result<(), String> {
             .GetFolder(&BSTR::from("\\"))
             .map_err(|error| format!("{error}"))?;
         folder
-            .DeleteTask(&BSTR::from(TASK_NAME), 0)
+            .DeleteTask(&BSTR::from(name), 0)
             .map_err(|error| format!("{error}"))?;
     }
     Ok(())
@@ -157,7 +163,7 @@ fn write_run_value(command: &str) -> Result<(), String> {
             None,
         );
         if result != windows::Win32::Foundation::ERROR_SUCCESS {
-            return Err(format!("打开启动项注册表失败：{result:?}"));
+            return Err(t!("task-registry-open-failed", error = format!("{result:?}")).to_string());
         }
         let result = RegSetValueExW(
             key,
@@ -168,16 +174,18 @@ fn write_run_value(command: &str) -> Result<(), String> {
         );
         let _ = RegCloseKey(key);
         if result != windows::Win32::Foundation::ERROR_SUCCESS {
-            return Err(format!("写入启动项失败：{result:?}"));
+            return Err(
+                t!("task-registry-write-failed", error = format!("{result:?}")).to_string(),
+            );
         }
     }
     Ok(())
 }
 
 /// Remove the per-user Run value. A missing value is treated as success.
-fn remove_run_value() -> Result<(), String> {
+fn remove_run_value(name: &str) -> Result<(), String> {
     let key_path: Vec<u16> = OsStr::new(RUN_KEY).encode_wide().chain(Some(0)).collect();
-    let value_name: Vec<u16> = OsStr::new(RUN_VALUE).encode_wide().chain(Some(0)).collect();
+    let value_name: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
     unsafe {
         let mut key = Default::default();
         let result = RegCreateKeyExW(
@@ -192,22 +200,37 @@ fn remove_run_value() -> Result<(), String> {
             None,
         );
         if result != windows::Win32::Foundation::ERROR_SUCCESS {
-            return Err(format!("打开启动项注册表失败：{result:?}"));
+            return Err(t!("task-registry-open-failed", error = format!("{result:?}")).to_string());
         }
         let result = RegDeleteValueW(key, PCWSTR(value_name.as_ptr()));
         let _ = RegCloseKey(key);
         if result != windows::Win32::Foundation::ERROR_SUCCESS
             && result != windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
         {
-            return Err(format!("删除启动项失败：{result:?}"));
+            return Err(
+                t!("task-registry-delete-failed", error = format!("{result:?}")).to_string(),
+            );
         }
     }
     Ok(())
 }
 
+/// Drop the identities used before the project rename. Without this, an
+/// upgraded machine could keep both logon entries and start two supervisors.
+fn remove_legacy_entries() {
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().is_ok() {
+            let _ = delete_via_com(LEGACY_TASK_NAME);
+            CoUninitialize();
+        }
+    }
+    let _ = remove_run_value(LEGACY_RUN_VALUE);
+}
+
 /// Register auto-start: Task Scheduler COM first, registry Run fallback.
 pub fn install() -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("无法定位程序文件：{error}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|error| t!("err-locate-exe", error = error.to_string()).to_string())?;
     let user = current_user();
     let xml = task_xml(&exe.to_string_lossy(), &user);
     let command = autostart_command(exe.as_os_str());
@@ -217,9 +240,10 @@ pub fn install() -> Result<String, String> {
             Ok(()) => match register_via_com(&xml) {
                 Ok(()) => {
                     CoUninitialize();
-                    return Ok(format!(
-                        "已注册计划任务「{TASK_NAME}」，登录时自动运行：{command}"
-                    ));
+                    remove_legacy_entries();
+                    return Ok(
+                        t!("task-registered", name = TASK_NAME, command = &command).to_string()
+                    );
                 }
                 Err(error) => error,
             },
@@ -231,9 +255,8 @@ pub fn install() -> Result<String, String> {
 
     // COM path failed (common on locked-down machines) — fall back to Run key.
     write_run_value(&command)?;
-    Ok(format!(
-        "任务计划程序不可用（{com_error}），已改用注册表启动项，登录时自动运行：{command}"
-    ))
+    remove_legacy_entries();
+    Ok(t!("task-com-fallback", error = &com_error, command = &command).to_string())
 }
 
 /// Remove auto-start from both the Task Scheduler and the Run key.
@@ -242,31 +265,36 @@ pub fn uninstall() -> Result<String, String> {
     unsafe {
         match CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() {
             Ok(()) => {
-                if let Err(error) = delete_via_com() {
-                    com_note = format!("（任务计划程序：{error}）");
+                if let Err(error) = delete_via_com(TASK_NAME) {
+                    com_note = t!("task-com-note", error = &error).to_string();
                 }
+                // A missing legacy task is normal; cleanup is best-effort.
+                let _ = delete_via_com(LEGACY_TASK_NAME);
             }
-            Err(error) => com_note = format!("（任务计划程序：{error}）"),
+            Err(error) => com_note = t!("task-com-note", error = &error.to_string()).to_string(),
         }
         CoUninitialize();
     }
-    remove_run_value()?;
-    Ok(format!("已删除开机启动项{com_note}"))
+    remove_run_value(RUN_VALUE)?;
+    let _ = remove_run_value(LEGACY_RUN_VALUE);
+    Ok(t!("task-uninstalled", note = &com_note).to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{TASK_NAME, autostart_command, task_xml};
+    use super::{
+        LEGACY_RUN_VALUE, LEGACY_TASK_NAME, RUN_VALUE, TASK_NAME, autostart_command, task_xml,
+    };
 
     #[test]
     fn task_xml_has_logon_trigger_and_autostart_argument() {
-        let xml = task_xml(r"C:\Program Files\WebDAV Client\app.exe", r"CORP\alice");
+        let xml = task_xml(r"C:\Program Files\RustWebDavClient\app.exe", r"CORP\alice");
         assert!(xml.contains("<LogonTrigger>"));
         assert!(xml.contains("<UserId>CORP\\alice</UserId>"));
         assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert!(xml.contains("<Command>C:\\Program Files\\WebDAV Client\\app.exe</Command>"));
+        assert!(xml.contains("<Command>C:\\Program Files\\RustWebDavClient\\app.exe</Command>"));
         assert!(xml.contains("<Arguments>--autostart</Arguments>"));
         assert!(xml.contains("version=\"1.2\""));
     }
@@ -282,13 +310,17 @@ mod tests {
     #[test]
     fn autostart_command_quotes_path_and_appends_flag() {
         assert_eq!(
-            autostart_command(OsStr::new(r"C:\Program Files\WebDAV Client\app.exe")),
-            r#""C:\Program Files\WebDAV Client\app.exe" --autostart"#
+            autostart_command(OsStr::new(r"C:\Program Files\RustWebDavClient\app.exe")),
+            r#""C:\Program Files\RustWebDavClient\app.exe" --autostart"#
         );
     }
 
     #[test]
-    fn task_name_is_stable() {
-        assert_eq!(TASK_NAME, "WebDAV Client AutoMount");
+    fn autostart_identity_is_stable() {
+        assert_eq!(TASK_NAME, "RustWebDavClient AutoMount");
+        assert_eq!(RUN_VALUE, "RustWebDavClientAutoMount");
+        // These names are only used for upgrade cleanup and must not drift.
+        assert_eq!(LEGACY_TASK_NAME, "WebDAV Client AutoMount");
+        assert_eq!(LEGACY_RUN_VALUE, "WebDAVClientAutoMount");
     }
 }

@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use cpui::t;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, Url};
 
@@ -14,7 +15,7 @@ use super::path::{decode_href, encode_path, normalize};
 use super::xml::{PROPFIND_BODY, parse_multistatus};
 
 fn method(name: &[u8]) -> Result<Method, DavError> {
-    Method::from_bytes(name).map_err(|_| DavError::Protocol("无效的 HTTP 方法".into()))
+    Method::from_bytes(name).map_err(|_| DavError::Protocol(t!("dav-invalid-method").to_string()))
 }
 
 /// A connected WebDAV collection. `Clone` is cheap enough (Arc inside reqwest)
@@ -47,9 +48,7 @@ impl DavClient {
     ) -> Result<Self, DavError> {
         let mut base = Url::parse(profile.url.trim())?;
         if base.scheme() != "http" && base.scheme() != "https" {
-            return Err(DavError::InvalidUrl(
-                "仅支持 http:// 或 https:// 地址".into(),
-            ));
+            return Err(DavError::InvalidUrl(t!("dav-url-scheme").to_string()));
         }
         if !base.path().ends_with('/') {
             let mut path = base.path().to_owned();

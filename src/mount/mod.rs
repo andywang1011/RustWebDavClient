@@ -12,6 +12,9 @@ pub mod autostart;
 /// Immediate GUI → supervisor notification for `auto_mount` changes.
 pub mod signal;
 
+/// WinFsp runtime detection and guided installation.
+pub mod winfsp_install;
+
 #[cfg(feature = "winfsp")]
 pub(crate) mod dll;
 
@@ -26,9 +29,29 @@ use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-use crate::webdav::ConnectionProfile;
+use cpui::t;
 
-use self::status::{Heartbeat, MountState, MountStatus, remove_status};
+use crate::webdav::{ConnectionProfile, ErrorCategory};
+
+use self::status::{Heartbeat, MountStatus, remove_status};
+
+/// A mount failure with its reason preserved separately from the displayed
+/// text. Callers classify by `category`, never by parsing a localised string.
+#[derive(Debug, Clone)]
+pub struct MountFailure {
+    pub message: String,
+    pub category: ErrorCategory,
+}
+
+impl MountFailure {
+    pub fn new(message: String, category: ErrorCategory) -> Self {
+        Self { message, category }
+    }
+
+    pub fn other(message: String) -> Self {
+        Self::new(message, ErrorCategory::Other)
+    }
+}
 
 /// Start a detached, console-free mount subprocess for one service.
 /// The child writes its own status file and heartbeat; the GUI only reads it.
@@ -45,7 +68,8 @@ pub fn spawn_mount(profile_id: &str, drive: &str) -> Result<u32, String> {
 /// Dropping this handle later has the same detached behaviour as
 /// [`spawn_mount`].
 pub fn spawn_mount_child(profile_id: &str, drive: &str) -> Result<Child, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件：{e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| t!("err-locate-exe", error = e.to_string()).to_string())?;
     let mut command = Command::new(exe);
     command.args(["--mount", drive, "--profile", profile_id]);
     // The supervisor is a GUI process with no console. Detach the standard
@@ -62,7 +86,7 @@ pub fn spawn_mount_child(profile_id: &str, drive: &str) -> Result<Child, String>
     }
     command
         .spawn()
-        .map_err(|e| format!("启动挂载进程失败：{e}"))
+        .map_err(|e| t!("err-spawn-mount", error = e.to_string()).to_string())
 }
 
 /// Terminate a mount process and remove its status file immediately, so the
@@ -85,7 +109,7 @@ pub fn unmount(profile_id: &str, pid: u32) -> Result<(), String> {
         );
     }
     terminate_process(pid)?;
-    remove_status(profile_id).map_err(|e| format!("清理挂载状态失败：{e}"))
+    remove_status(profile_id).map_err(|e| t!("err-clear-status", error = e.to_string()).to_string())
 }
 
 #[cfg(windows)]
@@ -104,12 +128,12 @@ fn terminate_process(pid: u32) -> Result<(), String> {
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if handle.is_null() {
-            return Err(format!("找不到挂载进程 {pid}（可能已退出）"));
+            return Err(t!("err-process-not-found", pid = pid).to_string());
         }
         let terminated = TerminateProcess(handle, 1) != 0;
         CloseHandle(handle);
         if !terminated {
-            return Err(format!("终止挂载进程 {pid} 失败"));
+            return Err(t!("err-terminate-process", pid = pid).to_string());
         }
     }
     Ok(())
@@ -117,7 +141,7 @@ fn terminate_process(pid: u32) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn terminate_process(_pid: u32) -> Result<(), String> {
-    Err("卸载网络磁盘仅支持 Windows".into())
+    Err(t!("err-unmount-unsupported").to_string())
 }
 
 /// Mount `profile` as `drive` for a specific service and own its status file
@@ -128,15 +152,21 @@ fn terminate_process(_pid: u32) -> Result<(), String> {
 /// on disk with the error so the GUI can report it; a stale heartbeat makes
 /// the scanner drop it later. A normal unmount is initiated by the GUI, which
 /// terminates this process and removes the file itself.
-pub fn run_mount(profile_id: &str, profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
+pub fn run_mount(
+    profile_id: &str,
+    profile: &ConnectionProfile,
+    drive: &str,
+) -> Result<(), MountFailure> {
     let started = MountStatus::new(profile_id, drive, std::process::id());
-    let heartbeat = Heartbeat::start(started).map_err(|e| format!("写入挂载状态失败：{e}"))?;
+    let heartbeat = Heartbeat::start(started).map_err(|e| {
+        MountFailure::other(t!("err-write-status", error = e.to_string()).to_string())
+    })?;
 
     let result = mount_backend(profile, drive, || {
-        heartbeat.set_state(MountState::Mounted, None)
+        heartbeat.set_state(status::MountState::Mounted, None)
     });
-    if let Err(error) = &result {
-        heartbeat.set_state(MountState::Failed, Some(error.clone()));
+    if let Err(failure) = &result {
+        heartbeat.set_failed(failure.message.clone(), failure.category);
     }
     result
 }
@@ -146,7 +176,7 @@ fn mount_backend(
     profile: &ConnectionProfile,
     drive: &str,
     on_mounted: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<(), MountFailure> {
     winfsp::mount(profile, drive, on_mounted)
 }
 
@@ -155,14 +185,14 @@ fn mount_backend(
     _profile: &ConnectionProfile,
     _drive: &str,
     _on_mounted: impl FnOnce(),
-) -> Result<(), String> {
-    Err("此构建未启用 WinFsp 后端。请使用 `cargo run --release --features winfsp -- --mount X:` 重新构建。".into())
+) -> Result<(), MountFailure> {
+    Err(MountFailure::other(t!("err-no-winfsp-build").to_string()))
 }
 
 /// Mount without owning a status file. Kept as a thin public entry point;
 /// the binary uses `run_mount`.
 #[allow(dead_code)]
-pub fn mount(profile: &ConnectionProfile, drive: &str) -> Result<(), String> {
+pub fn mount(profile: &ConnectionProfile, drive: &str) -> Result<(), MountFailure> {
     mount_backend(profile, drive, || {})
 }
 

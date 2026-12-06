@@ -10,6 +10,8 @@
 
 use std::process::Command;
 
+use cpui::t;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -58,7 +60,7 @@ fn spawn_message_window(kind: &str, title: &str, message: &str) {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
-            log_info(&format!("ERROR [消息窗口] 无法定位程序文件：{error}"));
+            log_info(&t!("log-notify-no-exe", error = error.to_string()).to_string());
             return;
         }
     };
@@ -74,9 +76,15 @@ fn spawn_message_window(kind: &str, title: &str, message: &str) {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     if let Err(error) = command.spawn() {
-        log_info(&format!(
-            "ERROR [消息窗口] 无法显示：{error}；标题={title}；内容={message}"
-        ));
+        log_info(
+            &t!(
+                "log-notify-failed",
+                error = error.to_string(),
+                title = title,
+                message = message
+            )
+            .to_string(),
+        );
     }
 }
 

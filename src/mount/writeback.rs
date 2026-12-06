@@ -1,7 +1,7 @@
 //! Write-back failure tracking and retry for the WinFsp backend.
 //!
 //! A failed PUT must never silently discard the local spool: the file is kept
-//! in `%TEMP%\webdav-client-spool`, recorded in `pending.json`, and retried
+//! in `%TEMP%\RustWebDavClient-spool`, recorded in `pending.json`, and retried
 //! with exponential backoff by a background thread. Every state change is
 //! appended to the shared date-rotated log as JSON lines.
 
@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use cpui::t;
 
 use crate::diag;
 use crate::webdav::{DavClient, DavError, DavItem, parent};
@@ -72,9 +74,7 @@ impl WritebackManager {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|seconds| *seconds > 0);
         if let Some(seconds) = fail_seconds {
-            crate::diag::log_info(&format!(
-                "写回故障注入已启用：{seconds} 秒内 PUT 会强制失败"
-            ));
+            crate::diag::log_info(&t!("log-fault-injection", seconds = seconds).to_string());
         }
         let fail_until = fail_seconds.map(|seconds| Instant::now() + Duration::from_secs(seconds));
         Ok(Self {
@@ -112,7 +112,7 @@ impl WritebackManager {
             .and_then(|name| name.to_str())
             .map(str::to_owned)
         else {
-            return Err(DavError::Io("写入缓存文件名无效".into()));
+            return Err(DavError::Io(t!("dav-cache-name-invalid").to_string()));
         };
         if !self.submitting.lock().unwrap().insert(spool_file.clone()) {
             // Another callback or the retry worker is already uploading this
@@ -151,13 +151,18 @@ impl WritebackManager {
             }
             notified.insert(path.to_owned(), Instant::now());
         }
+        let error_text = error.to_string();
+        let detail = crate::logging::current_log_path().display().to_string();
         let text = format!(
-            "写回服务器失败，文件已保留在本地缓存并将自动重试。\n\n路径：{path}\n错误：{error}\n\n详情：{}",
-            crate::logging::current_log_path().display()
+            "{}\n\n{}\n{}\n\n{}",
+            cpui::t!("writeback-body"),
+            cpui::t!("writeback-path", path = path),
+            cpui::t!("writeback-error", error = &error_text),
+            cpui::t!("writeback-detail", detail = &detail),
         );
         // Never block a WinFsp callback thread on a modal dialog. The helper
         // spawns a detached --notify process, so this thread returns at once.
-        diag::show_warning("WebDAV 写回失败", &text);
+        diag::show_warning(&cpui::t!("writeback-title").to_string(), &text);
     }
 
     /// Clear stale directory listings after a successful background PUT.
@@ -173,9 +178,7 @@ impl WritebackManager {
     fn try_upload(&self, path: &str, spool: &Path, spool_file: &str) -> Result<(), DavError> {
         let before = file_stamp(spool);
         if self.fail_until.is_some_and(|until| Instant::now() < until) {
-            let error = DavError::Transport(
-                "故障注入：模拟 PUT 失败（WEBDAV_WRITEBACK_FAIL_SECONDS）".into(),
-            );
+            let error = DavError::Transport(t!("log-fault-injection-triggered").to_string());
             let message = error.to_string();
             let attempts = self.record_failure(path, spool, spool_file, before, &message);
             self.log("inject_failed", path, attempts, Some(&message));
@@ -262,7 +265,7 @@ impl WritebackManager {
                     "spool_missing",
                     &entry.path,
                     entry.attempts,
-                    Some("缓存文件已丢失，放弃该次写回"),
+                    Some(&t!("log-cache-lost").to_string()),
                 );
                 continue;
             };
@@ -275,7 +278,7 @@ impl WritebackManager {
                     queued.stamp = Some(current);
                     queued.attempts = 0;
                     queued.next_attempt = now + backoff(1);
-                    queued.last_error = "重试前检测到文件被修改，重新计时".into();
+                    queued.last_error = t!("log-retry-reset").to_string();
                 }
                 save_pending(&self.pending_path, &pending);
                 self.log("file_changed", &entry.path, 0, None);

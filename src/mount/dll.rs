@@ -10,6 +10,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cpui::t;
+
 const DLL_NAME: &str = "winfsp-x64.dll";
 const EMBEDDED_DLL: &[u8] = include_bytes!("../../assets/winfsp-x64.dll");
 
@@ -17,8 +19,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Release the DLL next to the running exe when missing.
 pub(crate) fn ensure_dll() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序文件：{e}"))?;
-    let dir = exe.parent().ok_or_else(|| "无法定位程序目录".to_string())?;
+    let exe = std::env::current_exe()
+        .map_err(|e| t!("err-locate-exe", error = e.to_string()).to_string())?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| t!("err-locate-exe-dir").to_string())?;
     write_if_missing(EMBEDDED_DLL, &dir.join(DLL_NAME))
 }
 
@@ -37,7 +42,12 @@ fn write_if_missing(data: &[u8], target: &Path) -> Result<(), String> {
     ));
     if let Err(error) = fs::write(&tmp, data) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("释放 {DLL_NAME} 失败：{error}"));
+        return Err(t!(
+            "err-release-dll",
+            name = DLL_NAME,
+            error = error.to_string()
+        )
+        .to_string());
     }
     match fs::rename(&tmp, target) {
         Ok(()) => Ok(()),
@@ -47,7 +57,12 @@ fn write_if_missing(data: &[u8], target: &Path) -> Result<(), String> {
         }
         Err(error) => {
             let _ = fs::remove_file(&tmp);
-            Err(format!("释放 {DLL_NAME} 失败：{error}"))
+            Err(t!(
+                "err-release-dll",
+                name = DLL_NAME,
+                error = error.to_string()
+            )
+            .to_string())
         }
     }
 }

@@ -5,6 +5,7 @@
 //! The on-disk form is `enc:<hex>`; anything else is treated as legacy
 //! plaintext so old configuration files keep working.
 
+use cpui::t;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -30,17 +31,17 @@ fn to_hex(bytes: &[u8]) -> String {
 
 fn from_hex(hex: &str) -> Result<Vec<u8>, String> {
     if !hex.len().is_multiple_of(2) {
-        return Err("密文长度无效".into());
+        return Err(t!("err-cipher-length").to_string());
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
     for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char)
             .to_digit(16)
-            .ok_or_else(|| "密文包含非十六进制字符".to_string())?;
+            .ok_or_else(|| t!("err-cipher-hex").to_string())?;
         let lo = (pair[1] as char)
             .to_digit(16)
-            .ok_or_else(|| "密文包含非十六进制字符".to_string())?;
+            .ok_or_else(|| t!("err-cipher-hex").to_string())?;
         out.push(((hi << 4) | lo) as u8);
     }
     Ok(out)
@@ -68,7 +69,7 @@ pub fn protect(plain: &str) -> Result<String, String> {
             &mut output,
         )
     };
-    ok.map_err(|error| format!("加密凭据失败：{error}"))?;
+    ok.map_err(|error| t!("err-encrypt", error = error.to_string()).to_string())?;
     let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
     let stored = format!("{PREFIX}{}", to_hex(bytes));
     unsafe {
@@ -102,11 +103,11 @@ pub fn unprotect(stored: &str) -> Result<String, String> {
         )
     };
     if let Err(error) = result {
-        return Err(format!("解密凭据失败：{error}"));
+        return Err(t!("err-decrypt", error = error.to_string()).to_string());
     }
     let plain = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
     let decoded = String::from_utf8(plain.to_vec())
-        .map_err(|error| format!("解密凭据不是有效文本：{error}"))?;
+        .map_err(|error| t!("err-decrypt-text", error = error.to_string()).to_string())?;
     unsafe {
         LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
     }

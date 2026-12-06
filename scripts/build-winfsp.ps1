@@ -49,7 +49,7 @@ if (-not $env:RUSTUP_HOME) {
 
 $libclangDll = $null
 if ($env:LOCALAPPDATA) {
-    $candidate = Join-Path $env:LOCALAPPDATA 'WebDavClient\libclang\libclang.dll'
+    $candidate = Join-Path $env:LOCALAPPDATA 'RustWebDavClient\libclang\libclang.dll'
     if (Test-Path $candidate) { $libclangDll = $candidate }
 }
 

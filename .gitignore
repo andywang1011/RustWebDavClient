@@ -47,3 +47,6 @@ desktop.ini
 .workbuddy/
 .idea/
 .vscode/
+
+# Local development notes and design records (not distributed)
+docs/

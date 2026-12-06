@@ -1,0 +1,305 @@
+# RustWebDavClient 界面文案（源语言：简体中文）
+# 所有面向用户的文字集中在这里，由 cpui 的 Fluent i18n 在启动时安装。
+
+# ---- 状态徽章 ------------------------------------------------------------
+badge-mounted = 已挂载
+badge-unmounted = 未挂载
+badge-starting = 启动中
+badge-detecting = 检测中
+badge-mount-failed = 挂载失败：{ $error }
+badge-unknown-error = 未知错误
+badge-auth-failed = 用户名或密码错误
+badge-network-failed = 服务器不可达
+badge-connection-failed = 连接失败
+
+drive-invalid = 盘符无效
+drive-config-conflict = 盘符已被其他服务配置
+drive-mount-conflict = 盘符已被其他挂载占用
+drive-system-conflict = 盘符已被系统占用
+
+# ---- 状态栏 --------------------------------------------------------------
+status-ready = 准备就绪
+status-disconnected = 已断开连接
+status-new-service = 新建服务
+status-edit-service = 编辑服务：{ $name }
+status-delete-unmount-failed = 删除失败，无法卸载服务：{ $error }
+status-delete-failed = 删除服务失败：{ $error }
+status-deleted = 已删除服务：{ $name }
+status-save-failed = 保存服务失败：{ $error }
+status-connecting = 正在连接…
+status-loading = 正在加载…
+status-connected = 已连接到 { $url }
+status-downloading = 正在下载 { $name }
+status-uploading = 正在上传 { $name }
+status-creating-folder = 正在创建文件夹…
+status-renaming = 正在重命名…
+status-deleting = 正在删除…
+status-folder-name-empty = 文件夹名称不能为空
+status-select-item = 请先选择一个项目
+status-items-count = { $count } 个项目
+status-saved-to = 已保存到 { $path }
+status-uploaded = 已上传 { $name }
+status-supervisor-started = 自动挂载守护已启动
+status-supervisor-failed = 自动挂载守护启动失败：{ $error }
+status-mount-no-drive = 请先在配置中指定盘符
+status-mount-failed = 无法挂载 { $name }：{ $reason }
+status-mount-no-winfsp = 请先安装 WinFsp，网络磁盘挂载不可用
+status-mounting = 正在挂载 { $name } → { $drive }
+status-mount-spawn-failed = 启动挂载失败：{ $error }
+status-unmounted-auto-off = 已卸载并关闭自动挂载：{ $name }
+status-unmount-auto-off-failed = 已卸载，但关闭自动挂载失败：{ $error }
+status-unmount-failed = 卸载失败：{ $error }
+error-not-mounted = 服务当前未挂载
+status-winfsp-declined = 未安装 WinFsp，挂载与自动挂载不可用
+status-preferences-save-failed = 保存选择失败：{ $error }
+status-winfsp-installing = 正在下载并安装 WinFsp，请稍候…
+status-ui-not-ready = 界面尚未就绪，请稍后重试
+status-remount-failed = 配置已保存，但卸载旧盘符失败：{ $error }
+status-remounted = 已按新盘符 { $drive } 重新挂载
+status-url-required = 请先填写服务器地址
+status-winfsp-install-failed = 安装 WinFsp 失败：{ $error }
+title-winfsp-install-failed = 安装 WinFsp 失败
+status-auto-mount-updated = 已更新 “{ $name }” 的自动挂载
+status-auto-mount-save-failed = 保存自动挂载失败：{ $error }
+status-footer = { $count } 个服务 · { $mounted } 个已挂载 · 上次状态扫描：{ $scan }
+status-scan-seconds-ago = { $seconds } 秒前
+status-never-scanned = 尚未扫描
+status-autostart-enabled = 开机自动挂载---启用
+status-autostart-disabled = 开机自动挂载---取消
+status-autostart-save-failed = 保存开关状态失败：{ $error }
+status-autostart-failed = 开机自动挂载失败：{ $error }
+
+# ---- 菜单栏 --------------------------------------------------------------
+menu-services = 服务
+menu-add-service = 添加服务…
+menu-refresh-status = 刷新状态
+menu-back-to-services = 返回服务列表
+menu-disconnect = 断开连接
+menu-actions = 操作
+menu-refresh = 刷新
+menu-upload-file = 上传文件…
+menu-new-folder = 新建文件夹…
+menu-download = 下载
+menu-rename = 重命名…
+menu-delete = 删除
+menu-help = 帮助
+menu-about = 关于
+menu-open = 打开
+
+# ---- 服务列表 ------------------------------------------------------------
+svc-title = WebDAV 服务
+svc-boot-mount = 开机挂载
+svc-boot-mount-tooltip = 开启后注册登录自动挂载；关闭则删除自启任务/启动项
+svc-winfsp-unavailable-tooltip = 未安装 WinFsp，自动挂载不可用
+svc-refresh-tooltip = 重新扫描所有服务的挂载状态与服务器可达性
+svc-add = 添加服务
+svc-add-tooltip = 新增一个 WebDAV 服务配置
+svc-install-winfsp = 安装 WinFsp
+svc-install-winfsp-tooltip = 下载官方安装包并静默安装，启用网络磁盘挂载
+svc-empty-title = 还没有 WebDAV 服务
+svc-empty-hint = 添加一个服务后，可在这里浏览文件并挂载为网络磁盘。
+svc-add-first = 添加第一个 WebDAV 服务
+svc-auto-mount = 自动挂载
+svc-auto-mount-tooltip = 开机/启动程序时自动挂载此服务
+svc-configure = 配置
+svc-configure-tooltip = 编辑此服务的连接与挂载配置
+svc-browse = 浏览
+svc-browse-tooltip = 打开文件浏览器浏览此服务的远端文件
+svc-unmount = 卸载
+svc-unmount-tooltip = 终止挂载进程，卸载此网络磁盘
+svc-mount = 挂载
+svc-mount-tooltip = 将此服务挂载为网络磁盘
+svc-mount-no-winfsp-tooltip = 未安装 WinFsp，挂载不可用
+svc-delete = 删除
+svc-delete-tooltip = 删除此服务（若已挂载会先卸载）
+
+# ---- 服务配置表单 --------------------------------------------------------
+form-title-add = 添加 WebDAV 服务
+form-title-edit = 配置 WebDAV 服务
+form-hint = 保存服务后可从列表浏览文件或挂载为网络磁盘
+form-field-url = 服务器地址
+form-field-auth = 认证方式
+form-field-username = 用户名
+form-field-password = 密码
+form-field-name = 服务名称
+form-placeholder-name = 可选，便于下次识别
+form-field-drive = 网络磁盘盘符
+form-no-drive = 无可用盘符
+form-switch-auto-mount = 启动程序时自动挂载为网络磁盘
+form-switch-auto-mount-tooltip = 保存后立即挂载，并在下次启动程序时自动挂载
+form-hint-auto-mount = 勾选后保存即刻挂载，下次启动程序时也会自动挂载。
+form-checkbox-invalid-certs = 允许不受信任的 TLS 证书（仅用于测试环境）
+form-url-hint = 提示：地址应指向 WebDAV 集合目录，通常以 / 结尾。
+
+# ---- 文件浏览器 ----------------------------------------------------------
+browse-title-fallback = WebDAV 文件
+browse-services = 服务列表
+browse-services-tooltip = 返回服务列表
+browse-back = 返回
+browse-back-tooltip = 返回上一次浏览的目录
+browse-up = 上级
+browse-up-tooltip = 返回上一级目录
+browse-refresh-tooltip = 重新加载当前目录
+browse-upload = 上传
+browse-upload-tooltip = 选择本地文件上传到当前目录
+browse-new-folder = 新建文件夹
+browse-new-folder-tooltip = 在当前目录创建新文件夹
+browse-filter-placeholder = 筛选当前目录…
+browse-col-name = 名称
+browse-col-type = 类型
+browse-col-size = 大小
+browse-col-modified = 修改时间
+browse-folder = 文件夹
+browse-file = 文件
+browse-selected = 已选择：{ $name } · { $kind }
+
+# ---- 对话框 --------------------------------------------------------------
+common-cancel = 取消
+common-save = 保存
+common-delete = 删除
+common-create = 创建
+common-got-it = 知道了
+
+dlg-connect-failed = 连接失败
+dlg-winfsp-title = 需要 WinFsp
+dlg-winfsp-body = 网络磁盘挂载依赖 WinFsp 驱动。当前系统未检测到有效安装。
+dlg-winfsp-body2 = 未安装时，挂载按钮与自动挂载开关均不可用。
+dlg-winfsp-installing = 正在下载并安装，请稍候…
+dlg-winfsp-later = 暂不安装
+dlg-winfsp-install = 安装
+dlg-about-description = 基于 Rust 与 cpui 构建的轻量级 WebDAV 桌面客户端，支持将 WebDAV 服务挂载为网络磁盘。
+dlg-delete-service-title = 删除服务
+dlg-delete-service-body = 确定要删除 “{ $name }” 吗？此服务的连接配置将被移除。
+dlg-cancel-edit-tooltip = 放弃修改并返回服务列表
+dlg-save-tooltip = 保存配置并返回服务列表
+dlg-save-browse = 保存并浏览
+dlg-save-browse-tooltip = 保存配置并立即连接浏览此服务
+dlg-cancel-delete-tooltip = 取消删除并关闭
+dlg-confirm-delete-service-tooltip = 确认删除此服务配置
+dlg-delete-file-title = 确认删除
+dlg-delete-file-body = 确定要删除 “{ $name }” 吗？此操作不可撤销。
+dlg-new-folder-title = 新建文件夹
+dlg-folder-name-placeholder = 文件夹名称
+dlg-cancel-create-tooltip = 取消创建并关闭
+dlg-create-tooltip = 在当前目录创建该文件夹
+dlg-rename-title = 重命名
+dlg-cancel-rename-tooltip = 取消重命名并关闭
+dlg-confirm-rename-tooltip = 确认使用新名称
+
+# ---- 其他面向用户的文字 --------------------------------------------------
+common-unnamed-connection = 未命名连接
+auth-anonymous = 匿名访问
+auth-basic = 用户名 / 密码
+worker-created-folder = 已创建文件夹 “{ $name }”
+worker-deleted = 已删除 “{ $name }”
+worker-renamed = 已重命名为 “{ $name }”
+winfsp-install-done = WinFsp 安装完成，网络磁盘挂载已启用
+winfsp-install-reboot = WinFsp 安装完成，但需要重启电脑后生效
+writeback-title = WebDAV 写回失败
+writeback-body = 写回服务器失败，文件已保留在本地缓存并将自动重试。
+writeback-path = 路径：{ $path }
+writeback-error = 错误：{ $error }
+writeback-detail = 详情：{ $detail }
+cli-profile-not-found = 找不到 id 为 { $id } 的服务，请检查配置。
+cli-no-profile = 没有已保存的连接，请先在图形界面中保存一个连接。
+cli-winfsp-missing = 未检测到 WinFsp 安装，请先安装后再挂载网络磁盘。
+title-mount-failed = 挂载失败
+cli-mount-failed = 挂载失败：{ $error }
+cli-gui-start-failed = 界面启动失败：{ $error }
+
+# ---- WebDAV 错误前缀 ----------------------------------------------------
+dav-http-failed = { $method } 失败：HTTP { $status } { $detail }
+dav-network-failed = 网络连接失败：{ $error }
+dav-xml-failed = 服务器返回的 XML 无法解析：{ $error }
+dav-invalid-url = 地址无效：{ $error }
+dav-io-failed = 本地文件操作失败：{ $error }
+dav-protocol-failed = 服务器响应不符合 WebDAV 规范：{ $error }
+dav-invalid-method = 无效的 HTTP 方法
+dav-url-scheme = 仅支持 http:// 或 https:// 地址
+dav-xml-multistatus = 期望 multistatus，实际得到 { $actual }
+dav-cache-name-invalid = 写入缓存文件名无效
+
+# ---- 挂载与守护错误前缀 -------------------------------------------------
+err-locate-exe = 无法定位程序文件：{ $error }
+err-locate-exe-dir = 无法定位程序目录
+err-release-dll = 释放 { $name } 失败：{ $error }
+err-spawn-mount = 启动挂载进程失败：{ $error }
+err-clear-status = 清理挂载状态失败：{ $error }
+err-process-not-found = 找不到挂载进程 { $pid }（可能已退出）
+err-terminate-process = 终止挂载进程 { $pid } 失败
+err-unmount-unsupported = 卸载网络磁盘仅支持 Windows
+err-write-status = 写入挂载状态失败：{ $error }
+err-no-winfsp-build = 此构建未启用 WinFsp 后端，请使用带 winfsp 功能的构建运行 --mount X:
+err-winfsp-init = WinFsp 初始化失败：{ $error }
+err-connect-server = 连接服务器失败：{ $error }
+err-spool-dir = 无法创建写入缓存目录：{ $error }
+err-writeback-init = 初始化写回重试队列失败：{ $error }
+err-create-filesystem = 创建文件系统失败：{ $error }
+err-mount-drive = 挂载 { $drive } 失败：{ $error }
+err-start-filesystem = 启动文件系统失败：{ $error }
+err-hash-mismatch = 安装包校验失败：期望 { $expected }，实际 { $actual }
+err-create-client = 创建下载客户端失败：{ $error }
+err-download-winfsp = 下载 WinFsp 失败：{ $error }
+err-download-http = 下载 WinFsp 失败：HTTP { $status }
+err-read-package = 读取 WinFsp 安装包失败：{ $error }
+err-save-package = 保存 WinFsp 安装包失败：{ $error }
+err-launch-installer = 无法启动 WinFsp 安装程序：{ $error }
+err-installer-exit = WinFsp 安装失败，退出码 { $code }
+err-autostart-spawn = 启动自动挂载守护失败：{ $error }
+err-drive-invalid = 未指定有效盘符
+err-drive-config-conflict = 盘符 { $drive } 已被其他服务配置
+err-drive-mount-conflict = 盘符 { $drive } 已被其他挂载占用
+err-drive-system-conflict = 盘符 { $drive } 已被系统占用
+
+# ---- 后台日志 -----------------------------------------------------------
+log-mounted = WebDAV 已挂载为 { $drive }；关闭进程即卸载。
+log-retry = { $reason }；{ $delay } 后重试
+log-probe-ok = 服务可达
+log-auth-stop = 认证失败，停止重试：{ $error }
+log-network-timeout = 等待网络超时：{ $error }
+log-auth-suspended = 认证失败，挂起直到凭据变更：{ $error }
+log-watch-start = 开始守护服务
+log-watch-stop-auto = 守护结束：自动挂载已关闭
+log-watch-stop-deleted = 守护结束：服务已删除
+log-credentials-changed = 凭据已更新，恢复挂载尝试
+log-adopt-user = 接管用户重新挂载的进程
+log-adopt-existing = 接管已有挂载
+log-adopt-exited = 接管的挂载已退出
+log-auth-mount-suspended = 挂载时认证失败，挂起直到凭据变更
+log-network-unreachable = 网络不可达
+log-spawn-failed = 启动挂载进程失败
+log-spawned = 已启动挂载进程 → { $drive }
+log-mounted-confirmed = 挂载已确认
+log-child-early-exit = 挂载进程在确认前退出
+log-confirm-timeout = 30 秒内未确认挂载结果（PID { $pid }）
+log-child-exit = 挂载进程退出，退出码 { $code }
+log-suppressed = 用户主动卸载，暂停拉起
+log-mount-start-failed = 挂载进程启动失败
+log-child-crashed = 挂载进程异常退出
+log-watch-end = 守护线程退出
+log-already-running = 已有 autostart 实例在运行
+log-no-winfsp = 未检测到 WinFsp，自动挂载未启动
+log-autostart-start = 自动挂载守护启动
+log-watch-started = 已启动服务守护
+log-idle-exit = 所有服务已主动卸载，守护进程退出
+log-fault-injection = 写回故障注入已启用：{ $seconds } 秒内 PUT 会强制失败
+log-fault-injection-triggered = 故障注入：模拟 PUT 失败（WEBDAV_WRITEBACK_FAIL_SECONDS）
+log-cache-lost = 缓存文件已丢失，放弃该次写回
+log-retry-reset = 重试前检测到文件被修改，重新计时
+log-put-failed = PUT 失败：HTTP { $status }
+log-notify-no-exe = ERROR [消息窗口] 无法定位程序文件：{ $error }
+log-notify-failed = ERROR [消息窗口] 无法显示：{ $error }；标题={ $title }；内容={ $message }
+
+# ---- 凭据与开机启动 -----------------------------------------------------
+err-cipher-length = 密文长度无效
+err-cipher-hex = 密文包含非十六进制字符
+err-encrypt = 加密凭据失败：{ $error }
+err-decrypt = 解密凭据失败：{ $error }
+err-decrypt-text = 解密凭据不是有效文本：{ $error }
+task-registry-open-failed = 打开启动项注册表失败：{ $error }
+task-registry-write-failed = 写入启动项失败：{ $error }
+task-registry-delete-failed = 删除启动项失败：{ $error }
+task-registered = 已注册计划任务「{ $name }」，登录时自动运行：{ $command }
+task-com-fallback = 任务计划程序不可用（{ $error }），已改用注册表启动项，登录时自动运行：{ $command }
+task-com-note = （任务计划程序：{ $error }）
+task-uninstalled = 已删除开机启动项{ $note }

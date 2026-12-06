@@ -19,7 +19,7 @@ mod os {
     };
     use windows::core::PCWSTR;
 
-    const EVENT_NAME: &str = r"Local\WebDavClient-ConfigChanged";
+    const EVENT_NAME: &str = r"Local\RustWebDavClient-ConfigChanged";
 
     fn event_name() -> Vec<u16> {
         OsStr::new(EVENT_NAME)

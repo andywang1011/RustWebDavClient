@@ -3,6 +3,7 @@
 //! WebDAV servers use different namespace prefixes (`d:`, `D:`, default), so we
 //! match on the local name of each element instead of a fixed prefix.
 
+use cpui::t;
 use roxmltree::Node;
 
 use super::error::DavError;
@@ -20,10 +21,9 @@ pub(crate) fn parse_multistatus(body: &str) -> Result<Vec<DavItem>, DavError> {
     let doc = roxmltree::Document::parse(body)?;
     let root = doc.root_element();
     if root.tag_name().name() != "multistatus" {
-        return Err(DavError::Protocol(format!(
-            "期望 multistatus，实际得到 {}",
-            root.tag_name().name()
-        )));
+        return Err(DavError::Protocol(
+            t!("dav-xml-multistatus", actual = root.tag_name().name()).to_string(),
+        ));
     }
 
     let mut items = Vec::new();

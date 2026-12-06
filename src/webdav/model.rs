@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cpui::t;
 use serde::{Deserialize, Serialize};
 
 /// Authentication scheme used for a connection.
@@ -13,11 +14,14 @@ pub enum AuthKind {
 }
 
 impl AuthKind {
-    pub const ALL: [(Self, &'static str); 3] = [
-        (Self::Anonymous, "匿名访问"),
-        (Self::Basic, "用户名 / 密码"),
-        (Self::Bearer, "Bearer Token"),
-    ];
+    /// Localized choices for the authentication select widget.
+    pub fn all() -> [(Self, String); 3] {
+        [
+            (Self::Anonymous, t!("auth-anonymous").to_string()),
+            (Self::Basic, t!("auth-basic").to_string()),
+            (Self::Bearer, "Bearer Token".to_string()),
+        ]
+    }
 }
 
 /// Persisted connection settings.
@@ -44,11 +48,11 @@ pub struct ConnectionProfile {
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl ConnectionProfile {
-    pub fn display_name(&self) -> &str {
+    pub fn display_name(&self) -> String {
         if self.name.is_empty() {
-            "未命名连接"
+            t!("common-unnamed-connection").to_string()
         } else {
-            &self.name
+            self.name.clone()
         }
     }
 
