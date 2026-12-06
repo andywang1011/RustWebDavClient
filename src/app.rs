@@ -10,6 +10,9 @@ use cpui::{
     Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Tone, Ui, t,
 };
 use url::Url;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::PCWSTR;
 
 use crate::config::{self, Config};
 use crate::mount::{
@@ -30,6 +33,9 @@ const SETTLE_REPAINT: Duration = Duration::from_secs(6);
 const SETTLE_SCAN_INTERVAL: Duration = Duration::from_millis(200);
 /// Normal idle scan interval.
 const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Project releases page, linked from the About dialog.
+const RELEASES_URL: &str = "https://github.com/andywang1011/RustWebDavClient/releases";
 
 /// A settle deadline is active while `now` is still before it.
 fn is_settling(until: Option<Instant>, now: Instant) -> bool {
@@ -1994,14 +2000,27 @@ impl ClientApp {
             }
         }
 
-        if ui
-            .alert_dialog("about", "RustWebDavClient")
-            .description(t!("dlg-about-description"))
-            .confirm(t!("common-got-it"))
-            .confirmed()
-        {
-            // Dialog closes itself after confirmation.
-        }
+        ui.dialog("about").title("RustWebDavClient").children(|ui| {
+            if ui
+                .rich_text::<bool>(|t| {
+                    t.text(t!("dlg-about-description"));
+                    t.text("\n");
+                    t.text(t!("dlg-about-version", version = env!("CARGO_PKG_VERSION")));
+                    t.text("\n");
+                    t.link(t!("dlg-about-release-link"), true);
+                })
+                .clicked_key()
+                .is_some()
+            {
+                open_releases_page();
+            }
+
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button(t!("common-got-it")).primary().clicked() {
+                    ui.close_dialog("about");
+                }
+            });
+        });
 
         if let Some(id) = self.pending_delete_profile.clone() {
             let name = self
@@ -2222,6 +2241,24 @@ fn suggest_name(url: &str) -> String {
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
         .filter(|host| !host.is_empty())
         .unwrap_or_else(|| t!("common-unnamed-connection").to_string())
+}
+
+/// Open the releases page in the default browser. A failure here is cosmetic
+/// (the About dialog still shows the URL as text), so it is deliberately
+/// ignored.
+fn open_releases_page() {
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let url: Vec<u16> = RELEASES_URL.encode_utf16().collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn format_size(size: Option<u64>) -> String {

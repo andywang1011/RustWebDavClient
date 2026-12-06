@@ -22,7 +22,9 @@ fn main() {
 }
 
 /// Locate `rc.exe` and `cvtres.exe` from the installed Windows SDK / VS Build
-/// Tools, then compile `assets/app.ico` into a COFF object in OUT_DIR.
+/// Tools, then compile the icon and VERSIONINFO resources into a COFF object
+/// in OUT_DIR. Cargo itself does not emit a Windows version resource, so the
+/// crate version must be written into the RC script explicitly.
 fn compile_icon_resource() -> Option<PathBuf> {
     if !cfg!(target_os = "windows") {
         return None;
@@ -41,7 +43,45 @@ fn compile_icon_resource() -> Option<PathBuf> {
     // rc.exe interprets backslashes in quoted strings as C-style escapes, so
     // write the path with doubled separators (and forward slashes as fallback).
     let ico_win = ico.to_string_lossy().replace('\\', "\\\\");
-    std::fs::write(&rc, format!("1 ICON \"{ico_win}\"\n")).ok()?;
+    // FILEVERSION needs four numeric fields; Cargo versions are `major.minor.patch`.
+    let version = env!("CARGO_PKG_VERSION");
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    let mut pieces = core.split('.');
+    let major = pieces.next().unwrap_or("0");
+    let minor = pieces.next().unwrap_or("0");
+    let patch = pieces.next().unwrap_or("0");
+    let numeric_version = format!("{major},{minor},{patch},0");
+    let rc_script = format!(
+        "1 ICON \"{ico_win}\"\n\
+         1 VERSIONINFO\n\
+             FILEVERSION {numeric_version}\n\
+             PRODUCTVERSION {numeric_version}\n\
+             FILEFLAGSMASK 0x3fL\n\
+             FILEOS 0x00040004L\n\
+             FILETYPE 0x00000001L\n\
+             FILESUBTYPE 0x00000000L\n\
+         BEGIN\n\
+             BLOCK \"StringFileInfo\"\n\
+             BEGIN\n\
+                 BLOCK \"040904b0\"\n\
+                 BEGIN\n\
+                     VALUE \"CompanyName\", \"Andy\"\n\
+                     VALUE \"FileDescription\", \"RustWebDavClient - WebDAV desktop client\"\n\
+                     VALUE \"FileVersion\", \"{version}\"\n\
+                     VALUE \"InternalName\", \"RustWebDavClient\"\n\
+                     VALUE \"LegalCopyright\", \"Andy\"\n\
+                     VALUE \"OriginalFilename\", \"RustWebDavClient.exe\"\n\
+                     VALUE \"ProductName\", \"RustWebDavClient\"\n\
+                     VALUE \"ProductVersion\", \"{version}\"\n\
+                 END\n\
+             END\n\
+             BLOCK \"VarFileInfo\"\n\
+             BEGIN\n\
+                 VALUE \"Translation\", 0x409, 1200\n\
+             END\n\
+         END\n"
+    );
+    std::fs::write(&rc, rc_script).ok()?;
 
     let (rc_exe, cvtres_exe) = find_resource_tools()?;
 
