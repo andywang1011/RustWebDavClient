@@ -89,7 +89,8 @@ if ($libclangDll) {
     $env:LIBCLANG_PATH = Split-Path $libclangDll -Parent
 }
 
-$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+# This script lives at the project root, so $PSScriptRoot is the root.
+$projectRoot = $PSScriptRoot
 # Accept `build` (default), `test` or `clippy` as the first argument so the
 # whole verification loop uses the same MSVC environment.
 $command = 'build'

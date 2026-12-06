@@ -39,9 +39,9 @@ cargo build --release
 ### WinFsp 网络磁盘构建
 
 ```powershell
-.\scripts\build-winfsp.ps1            # Release 构建
-.\scripts\build-winfsp.ps1 test       # 运行含 winfsp feature 的测试
-.\scripts\build-winfsp.ps1 -Lint      # 严格 clippy 检查
+.\build-winfsp.ps1                    # Release 构建
+.\build-winfsp.ps1 test               # 运行含 winfsp feature 的测试
+.\build-winfsp.ps1 -Lint              # 严格 clippy 检查
 ```
 
 该脚本会自动设置 MSVC 的 `PATH` / `INCLUDE` / `LIB`，不需要切换 rustup 默认工具链。`winfsp-sys` 依赖 `bindgen`；若构建期找不到 `libclang.dll`，可从 PyPI 的 `libclang` wheel 中取出 `clang/native/libclang.dll`，放到 `%LOCALAPPDATA%\RustWebDavClient\libclang\libclang.dll`，脚本会自动设置 `LIBCLANG_PATH`。
@@ -104,8 +104,8 @@ cargo build --release
 2. 编写或修改与行为对应的测试，不要仅依赖手动验证。
 3. 提交前运行：
    - `cargo fmt --check`
-   - `cargo clippy --all-targets -- -D warnings`（WinFsp 相关改动使用 `.\scripts\build-winfsp.ps1 -Lint`）
-   - `cargo test` 或 `.\scripts\build-winfsp.ps1 test`
+   - `cargo clippy --all-targets -- -D warnings`（WinFsp 相关改动使用 `.\build-winfsp.ps1 -Lint`）
+   - `cargo test` 或 `.\build-winfsp.ps1 test`
 4. 在提交说明中写清动机、行为变化、验证命令和结果。
 5. 不要提交 `connections.json`、日志、MSI 安装包、生成的 exe/DLL，或任何凭据与密钥文件。
 6. `docs/` 目录不纳入版本控制，仅用于本地开发记录；需要共享的设计说明请放进提交内容中。
