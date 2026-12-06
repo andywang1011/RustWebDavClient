@@ -9,7 +9,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # `softprops/action-gh-release` creates the GitHub Release on v* tags,
+  # which requires write access to repository contents.
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
