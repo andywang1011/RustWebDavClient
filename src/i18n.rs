@@ -22,8 +22,17 @@ pub fn translations() -> Translations {
 static INSTALLED: Once = Once::new();
 
 /// Install once per process. Safe to call from `main` and from unit tests.
+///
+/// cpui picks the initial language from the OS preferences, which makes tests
+/// and CLI output depend on the machine locale (English on CI runners, Chinese
+/// locally). Pin the source language here so behaviour is deterministic; the
+/// GUI then applies the user's saved preference explicitly in
+/// `ClientApp::new()` via `set_language`.
 pub fn install() {
-    INSTALLED.call_once(|| translations().install());
+    INSTALLED.call_once(|| {
+        translations().install();
+        cpui::i18n::set_language("zh-CN");
+    });
 }
 
 /// A language's display name, written in that language itself. Unknown tags

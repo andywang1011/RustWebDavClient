@@ -2250,6 +2250,8 @@ mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
+    use cpui::t;
+
     use super::{
         ClientApp, ProbeOutcome, SETTLE_REPAINT, ServiceRow, ServiceStatus, View, is_settling,
         probe_targets, scan_interval,
@@ -2337,11 +2339,11 @@ mod tests {
             mount: ServiceStatus::Unmounted,
             probe: None,
         };
-        assert_eq!(row.label(), "未挂载");
+        assert_eq!(row.label(), t!("badge-unmounted").to_string());
 
         let mut opted_in = row;
         opted_in.auto_mount = true;
-        assert_eq!(opted_in.label(), "检测中");
+        assert_eq!(opted_in.label(), t!("badge-detecting").to_string());
     }
 
     #[test]
@@ -2350,11 +2352,11 @@ mod tests {
         let reachable = Some(ProbeOutcome::Reachable);
         assert_eq!(
             ServiceStatus::from_mount(None).label(reachable.as_ref()),
-            "未挂载"
+            t!("badge-unmounted").to_string()
         );
         assert_eq!(
             ServiceStatus::from_mount(Some(&mount(MountState::Starting))).label(None),
-            "启动中"
+            t!("badge-starting").to_string()
         );
         let unreachable = Some(ProbeOutcome::Failed {
             category: ErrorCategory::Network,
@@ -2363,10 +2365,13 @@ mod tests {
         assert_eq!(
             ServiceStatus::from_mount(Some(&mount(MountState::Mounted)))
                 .label(unreachable.as_ref()),
-            "已挂载"
+            t!("badge-mounted").to_string()
         );
         let failed = ServiceStatus::from_mount(Some(&mount(MountState::Failed)));
-        assert_eq!(failed.label(None), "挂载失败：服务器返回 403");
+        assert_eq!(
+            failed.label(None),
+            t!("badge-mount-failed", error = "服务器返回 403").to_string()
+        );
     }
 
     #[test]
@@ -2377,13 +2382,19 @@ mod tests {
             category: ErrorCategory::Authentication,
             error: "PROPFIND 失败：HTTP 401 Unauthorized".into(),
         });
-        assert_eq!(status.label(auth.as_ref()), "用户名或密码错误");
+        assert_eq!(
+            status.label(auth.as_ref()),
+            t!("badge-auth-failed").to_string()
+        );
         let network = Some(ProbeOutcome::Failed {
             category: ErrorCategory::Network,
             error: "connection refused".into(),
         });
-        assert_eq!(status.label(network.as_ref()), "服务器不可达");
-        assert_eq!(status.label(None), "检测中");
+        assert_eq!(
+            status.label(network.as_ref()),
+            t!("badge-network-failed").to_string()
+        );
+        assert_eq!(status.label(None), t!("badge-detecting").to_string());
     }
 
     #[test]
@@ -2430,7 +2441,7 @@ mod tests {
         let empty_system: HashSet<char> = HashSet::new();
         assert_eq!(
             app.drive_conflict_with_system("X:", Some("svc_1"), &empty_system),
-            Some("盘符已被其他服务配置".into())
+            Some(t!("drive-config-conflict").to_string())
         );
         assert_eq!(
             app.drive_conflict_with_system("Y:", Some("svc_1"), &empty_system),
@@ -2443,7 +2454,7 @@ mod tests {
         app.mount_states.insert("svc_other".into(), other);
         assert_eq!(
             app.drive_conflict_with_system("Q:", Some("svc_1"), &empty_system),
-            Some("盘符已被其他挂载占用".into())
+            Some(t!("drive-mount-conflict").to_string())
         );
 
         // A service's currently mapped drive is not a conflict for itself,
@@ -2465,11 +2476,11 @@ mod tests {
         let system_with_z: HashSet<char> = ['Z'].into_iter().collect();
         assert_eq!(
             app.drive_conflict_with_system("Z:", None, &system_with_z),
-            Some("盘符已被系统占用".into())
+            Some(t!("drive-system-conflict").to_string())
         );
         assert_eq!(
             app.drive_conflict_with_system("bad", None, &empty_system),
-            Some("盘符无效".into())
+            Some(t!("drive-invalid").to_string())
         );
     }
 
@@ -2518,11 +2529,13 @@ mod tests {
         };
 
         assert!(app.save_service());
-        assert!(
-            app.status.contains("无法挂载") && app.status.contains("盘符已被其他挂载占用"),
-            "status was {}",
-            app.status
-        );
+        let expected = t!(
+            "status-mount-failed",
+            name = "自动挂载测试",
+            reason = &t!("drive-mount-conflict").to_string()
+        )
+        .to_string();
+        assert_eq!(app.status, expected, "status was {}", app.status);
     }
 
     #[test]
