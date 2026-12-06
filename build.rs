@@ -76,10 +76,7 @@ fn compile_icon_resource() -> Option<PathBuf> {
 /// canonical install locations across VS editions (BuildTools locally,
 /// Enterprise on GitHub runners) and VS versions (2022 and 18 / VS 2026).
 fn find_resource_tools() -> Option<(PathBuf, PathBuf)> {
-    if let (Some(rc), Some(cvtres)) = (
-        find_on_path("rc.exe"),
-        find_on_path("cvtres.exe"),
-    ) {
+    if let (Some(rc), Some(cvtres)) = (find_on_path("rc.exe"), find_on_path("cvtres.exe")) {
         return Some((rc, cvtres));
     }
 
@@ -133,11 +130,7 @@ fn newest_executable(root: &Path, name: &str) -> Option<PathBuf> {
     found
         .iter()
         .rev()
-        .find(|p| {
-            p.to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("\\x64\\")
-        })
+        .find(|p| p.to_string_lossy().to_ascii_lowercase().contains("\\x64\\"))
         .cloned()
         .or_else(|| found.last().cloned())
 }
