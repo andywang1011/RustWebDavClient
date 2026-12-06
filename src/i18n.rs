@@ -1,18 +1,22 @@
 //! Application translations backed by cpui's Fluent i18n support.
 //!
-//! Simplified Chinese is the only (source) language for now. Keeping every
-//! user-facing string in `locales/zh-CN/app.ftl` means adding a language later
-//! is a matter of adding one file, without touching widget code.
+//! Simplified Chinese is the source language; English is the second catalog.
+//! Every user-facing string lives in the `locales` files, so adding another
+//! language is a matter of adding one file, without touching widget code.
 
 use std::sync::Once;
 
 use cpui::i18n::Translations;
+use cpui::t;
 
-const APP_FTL: &str = include_str!("../locales/zh-CN/app.ftl");
+const ZH_FTL: &str = include_str!("../locales/zh-CN/app.ftl");
+const EN_FTL: &str = include_str!("../locales/en-US/app.ftl");
 
-/// A fresh catalog, used both at startup and by the completeness test.
+/// The catalog, source language first so missing messages fall back to it.
 pub fn translations() -> Translations {
-    Translations::new().add("zh-CN", APP_FTL)
+    Translations::new()
+        .add("zh-CN", ZH_FTL)
+        .add("en-US", EN_FTL)
 }
 
 static INSTALLED: Once = Once::new();
@@ -20,6 +24,16 @@ static INSTALLED: Once = Once::new();
 /// Install once per process. Safe to call from `main` and from unit tests.
 pub fn install() {
     INSTALLED.call_once(|| translations().install());
+}
+
+/// A language's display name, written in that language itself. Unknown tags
+/// fall back to the tag so the menu always has a usable label.
+pub fn language_label(tag: &str) -> String {
+    match tag {
+        "zh-CN" => t!("lang-zh-CN").to_string(),
+        "en-US" => t!("lang-en-US").to_string(),
+        other => other.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -33,10 +47,20 @@ mod tests {
         assert_eq!(translations().check(), Vec::<String>::new());
     }
 
+    // Language is process-global: keep every assertion in one test so parallel
+    // tests cannot observe a half-switched catalog.
     #[test]
-    fn messages_render_in_source_language() {
+    fn messages_render_in_both_languages() {
         super::install();
+        cpui::i18n::set_language("zh-CN");
         assert_eq!(t!("badge-unmounted").to_string(), "未挂载");
         assert_eq!(t!("status-items-count", count = 3).to_string(), "3 个项目");
+
+        cpui::i18n::set_language("en-US");
+        assert_eq!(t!("badge-unmounted").to_string(), "Not mounted");
+        assert_eq!(t!("menu-language").to_string(), "Language");
+        assert_eq!(t!("lang-zh-CN").to_string(), "简体中文");
+
+        cpui::i18n::set_language("zh-CN");
     }
 }

@@ -29,6 +29,10 @@ pub struct Config {
     /// disabled because the driver is still absent.
     #[serde(default)]
     pub winfsp_install_declined: bool,
+    /// UI language tag chosen in the Language menu. Empty/absent means follow
+    /// the system preference at install time.
+    #[serde(default)]
+    pub language: String,
 }
 
 impl Config {

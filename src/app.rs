@@ -258,6 +258,10 @@ impl ClientApp {
         // `main` already installs the catalog; this also covers unit tests and
         // any embedding that constructs the app directly.
         crate::i18n::install();
+        // Restore the user's language choice before rendering any widget.
+        if !config.language.is_empty() {
+            cpui::i18n::set_language(&config.language);
+        }
         let profile_index = config
             .last_profile
             .min(config.profiles.len().saturating_sub(1));
@@ -1207,6 +1211,36 @@ impl ClientApp {
                     }
                 });
             }
+            ui.menu(t!("menu-language")).children(|ui| {
+                let current = cpui::i18n::language().unwrap_or_default();
+                for tag in cpui::i18n::languages() {
+                    let label = crate::i18n::language_label(&tag);
+                    // cpui treats `.checked()` as a switch: it deliberately keeps
+                    // the menu open for repeated toggles. A language is a radio
+                    // choice, so use a plain item (click closes the menu) and
+                    // mark the current one with a check icon instead.
+                    let item = ui.menu_item(label);
+                    let item = if current == tag {
+                        item.icon(IconName::Check)
+                    } else {
+                        item
+                    };
+                    if item.clicked() {
+                        ui.set_language(&tag);
+                        self.config.language = tag;
+                        if let Err(error) = config::save(&self.config) {
+                            self.status =
+                                t!("status-preferences-save-failed", error = &error.to_string())
+                                    .to_string();
+                        } else {
+                            // Cached strings were rendered in the old language;
+                            // refresh them on the next frame.
+                            self.status = t!("status-ready").to_string();
+                            self.refresh_requested = true;
+                        }
+                    }
+                }
+            });
             ui.menu(t!("menu-help")).children(|ui| {
                 if ui.menu_item(t!("menu-about")).clicked() {
                     ui.open_dialog("about");
