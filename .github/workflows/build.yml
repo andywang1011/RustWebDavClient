@@ -1,11 +1,11 @@
 name: Build
 
+# Builds are expensive (full MSVC + WinFsp toolchain), so they run only on
+# demand: pushing a v* tag publishes a release, or run this workflow manually
+# from the Actions tab. Regular commits to main trigger no CI.
 on:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
