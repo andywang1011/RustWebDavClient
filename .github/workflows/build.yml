@@ -64,6 +64,21 @@ jobs:
           "LIBCLANG_PATH=$(Split-Path $dll -Parent)" >> $env:GITHUB_ENV
           Write-Host "LIBCLANG_PATH=$(Split-Path $dll -Parent)"
 
+      # A pushed v* tag is the single source of truth for the binary version.
+      # Manual runs keep the Cargo.toml version. build.rs reads this variable
+      # and writes it to both VERSIONINFO and the generated APP_VERSION used
+      # by the About dialog.
+      - name: Resolve build version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v(.+)$') {
+            $version = $matches[1]
+            "RUSTWEBDAVCLIENT_VERSION=$version" >> $env:GITHUB_ENV
+            Write-Host "Build version: $version (from tag)"
+          } else {
+            Write-Host "Build version: Cargo.toml (manual run)"
+          }
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

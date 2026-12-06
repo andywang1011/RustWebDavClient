@@ -4,11 +4,17 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-env-changed=RUSTWEBDAVCLIENT_VERSION");
+
+    // The tag-driven CI build overrides this via RUSTWEBDAVCLIENT_VERSION;
+    // local builds keep using the version declared in Cargo.toml.
+    let version = resolve_version();
+    write_version_module(&version);
 
     // Embed the application icon into the exe so Explorer / taskbar show the
     // same icon as the cpui window. MSVC's rc.exe + cvtres.exe produce a COFF
     // object that both MSVC and GNU (self-contained) linkers accept.
-    if let Some(object) = compile_icon_resource() {
+    if let Some(object) = compile_icon_resource(&version) {
         println!("cargo:rustc-link-arg={}", object.display());
     } else {
         println!("cargo:warning=Windows SDK resource tools not found; exe icon not embedded");
@@ -21,11 +27,31 @@ fn main() {
     }
 }
 
+/// Version string used by both the embedded VERSIONINFO and the About dialog.
+/// CI sets `RUSTWEBDAVCLIENT_VERSION` to the pushed tag (without the `v`)
+/// so a tag alone is enough to produce a correctly versioned binary.
+fn resolve_version() -> String {
+    std::env::var("RUSTWEBDAVCLIENT_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+/// Generate a Rust constant consumed by the application. Keeping this in
+/// OUT_DIR ensures the exe properties and the About dialog cannot diverge.
+fn write_version_module(version: &str) {
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR not set"));
+    let path = out_dir.join("version.rs");
+    let source = format!("pub const APP_VERSION: &str = {version:?};\n");
+    std::fs::write(path, source).expect("failed to write version.rs");
+}
+
 /// Locate `rc.exe` and `cvtres.exe` from the installed Windows SDK / VS Build
 /// Tools, then compile the icon and VERSIONINFO resources into a COFF object
 /// in OUT_DIR. Cargo itself does not emit a Windows version resource, so the
 /// crate version must be written into the RC script explicitly.
-fn compile_icon_resource() -> Option<PathBuf> {
+fn compile_icon_resource(version: &str) -> Option<PathBuf> {
     if !cfg!(target_os = "windows") {
         return None;
     }
@@ -43,8 +69,7 @@ fn compile_icon_resource() -> Option<PathBuf> {
     // rc.exe interprets backslashes in quoted strings as C-style escapes, so
     // write the path with doubled separators (and forward slashes as fallback).
     let ico_win = ico.to_string_lossy().replace('\\', "\\\\");
-    // FILEVERSION needs four numeric fields; Cargo versions are `major.minor.patch`.
-    let version = env!("CARGO_PKG_VERSION");
+    // FILEVERSION needs four numeric fields; versions are `major.minor.patch`.
     let core = version.split(['-', '+']).next().unwrap_or(version);
     let mut pieces = core.split('.');
     let major = pieces.next().unwrap_or("0");
