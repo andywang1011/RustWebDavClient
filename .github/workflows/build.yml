@@ -1,0 +1,113 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    # Pinned to the VS 2022 image: the toolchain build.rs scans both VS 2022
+    # and VS 2026 layouts, but pinning avoids surprises when the default
+    # `windows-latest` image rolls forward.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: winfsp
+
+      # Sets INCLUDE / LIB / PATH for link.exe, rc.exe and cvtres.exe without
+      # hardcoding a Visual Studio edition.
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # winfsp-sys uses bindgen, which needs libclang.dll at build time.
+      # The runner ships LLVM; locate it and export LIBCLANG_PATH.
+      - name: Locate libclang
+        shell: pwsh
+        run: |
+          $dll = $null
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $candidates = @(
+            (Join-Path $env:PROGRAMFILES 'LLVM\bin\libclang.dll'),
+            (Join-Path $pf86 'LLVM\bin\libclang.dll')
+          )
+          $fromPath = (Get-Command libclang.dll -ErrorAction SilentlyContinue).Source
+          if ($fromPath) { $candidates = @($fromPath) + $candidates }
+          $dll = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $dll) {
+            $dll = Get-ChildItem $env:PROGRAMFILES -Filter libclang.dll -Recurse -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $dll) { throw 'libclang.dll not found on runner' }
+          "LIBCLANG_PATH=$(Split-Path $dll -Parent)" >> $env:GITHUB_ENV
+          Write-Host "LIBCLANG_PATH=$(Split-Path $dll -Parent)"
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --features winfsp -- -D warnings
+
+      - name: Test
+        run: cargo test --features winfsp
+
+      # winfsp-sys copies winfsp-x64.dll here from its bundled SDK; the exe
+      # delay-loads it, so ship it alongside the binary.
+      - name: Build release
+        shell: pwsh
+        run: |
+          $out = Join-Path $pwd 'target\release'
+          "WINFSP_DLL_OUTPUT_PATH=$out" >> $env:GITHUB_ENV
+          $env:WINFSP_DLL_OUTPUT_PATH = $out
+          cargo build --release --features winfsp
+
+      - name: Stage artifacts
+        shell: pwsh
+        run: |
+          $stage = Join-Path $pwd 'artifact'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\RustWebDavClient.exe' $stage
+          if (Test-Path 'target\release\winfsp-x64.dll') {
+            Copy-Item 'target\release\winfsp-x64.dll' $stage
+          }
+          Get-ChildItem $stage | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustWebDavClient
+          path: artifact/
+          if-no-files-found: error
+
+      - name: Package release archive
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'artifact\*' -DestinationPath 'RustWebDavClient.zip'
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: RustWebDavClient.zip
+          generate_release_notes: true

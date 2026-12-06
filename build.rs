@@ -69,26 +69,58 @@ fn compile_icon_resource() -> Option<PathBuf> {
     Some(obj)
 }
 
-/// Search Program Files for the newest SDK `rc.exe` and VS `cvtres.exe`.
-/// The build script runs on Windows only; this returns None elsewhere.
+/// Locate the SDK `rc.exe` and VS `cvtres.exe`.
+///
+/// Order matters: on developer machines and GitHub runners the MSVC dev
+/// prompt puts both on PATH, so try that first. Fall back to scanning the
+/// canonical install locations across VS editions (BuildTools locally,
+/// Enterprise on GitHub runners) and VS versions (2022 and 18 / VS 2026).
 fn find_resource_tools() -> Option<(PathBuf, PathBuf)> {
+    if let (Some(rc), Some(cvtres)) = (
+        find_on_path("rc.exe"),
+        find_on_path("cvtres.exe"),
+    ) {
+        return Some((rc, cvtres));
+    }
+
     // `ProgramFiles(x86)` contains parentheses, which some shells mangle.
     // Probe canonical locations directly instead of trusting the env var.
-    let candidates = [
+    let program_roots = [
         PathBuf::from("C:\\Program Files (x86)"),
         PathBuf::from("C:\\Program Files"),
     ];
-    let program_files_x86 = candidates
-        .iter()
-        .find(|p| p.join("Windows Kits/10/bin").is_dir())
-        .cloned()?;
 
-    let rc_root = program_files_x86.join("Windows Kits/10/bin");
-    let cvtres_root =
-        program_files_x86.join("Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC");
-    let rc = newest_executable(&rc_root, "rc.exe")?;
-    let cvtres = newest_executable(&cvtres_root, "cvtres.exe")?;
-    Some((rc, cvtres))
+    // Windows SDK: rc.exe lives under Windows Kits\10\bin\<ver>\x64.
+    let rc = program_roots
+        .iter()
+        .filter_map(|root| newest_executable(&root.join("Windows Kits/10/bin"), "rc.exe"))
+        .next()?;
+
+    // MSVC toolset: cvtres.exe lives under VC\Tools\MSVC\<ver>\bin\Hostx64\x64.
+    // Scan both Program Files roots, every common edition, and both VS 2022
+    // ("2022") and VS 2026 ("18") install directories.
+    let mut cvtres = None;
+    'outer: for root in &program_roots {
+        let vs_root = root.join("Microsoft Visual Studio");
+        for version in ["2022", "18"] {
+            for edition in ["Enterprise", "BuildTools", "Professional", "Community"] {
+                let tool_root = vs_root.join(version).join(edition).join("VC/Tools/MSVC");
+                if let Some(found) = newest_executable(&tool_root, "cvtres.exe") {
+                    cvtres = Some(found);
+                    break 'outer;
+                }
+            }
+        }
+    }
+    Some((rc, cvtres?))
+}
+
+/// Find an executable on PATH without shelling out to `where`.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Walk a tool root and return the newest matching executable. Prefer the
@@ -101,7 +133,11 @@ fn newest_executable(root: &Path, name: &str) -> Option<PathBuf> {
     found
         .iter()
         .rev()
-        .find(|p| p.to_string_lossy().contains("\\x64\\"))
+        .find(|p| {
+            p.to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("\\x64\\")
+        })
         .cloned()
         .or_else(|| found.last().cloned())
 }
