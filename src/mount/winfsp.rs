@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{
 use crate::mount::MountFailure;
 use crate::mount::writeback::{ItemCache, WritebackManager};
 use crate::webdav::{
-    ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent,
+    ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent, parse_filetime,
 };
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -113,6 +113,10 @@ fn hash_path(path: &str) -> u64 {
 }
 
 fn file_info_with_size(item: &DavItem, size: u64) -> FileInfo {
+    // WebDAV only exposes a modification timestamp (`DAV:getlastmodified`).
+    // Populate the Windows timestamps from it so Explorer shows dates; if the
+    // server omits or emits an unparseable value, leave them at zero.
+    let modified = item.modified.as_deref().and_then(parse_filetime);
     FileInfo {
         file_attributes: if item.is_dir {
             FILE_ATTRIBUTE_DIRECTORY
@@ -121,6 +125,10 @@ fn file_info_with_size(item: &DavItem, size: u64) -> FileInfo {
         },
         allocation_size: size,
         file_size: size,
+        creation_time: modified.unwrap_or(0),
+        last_access_time: modified.unwrap_or(0),
+        last_write_time: modified.unwrap_or(0),
+        change_time: modified.unwrap_or(0),
         index_number: hash_path(&item.path),
         ..Default::default()
     }
@@ -738,7 +746,7 @@ pub fn mount(
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_volume_label;
+    use super::{DavItem, file_info_with_size, sanitize_volume_label};
 
     #[test]
     fn volume_label_follows_windows_constraints() {
@@ -757,5 +765,41 @@ mod tests {
         let label = sanitize_volume_label(&"😀".repeat(20));
         assert_eq!(label.encode_utf16().count(), 32);
         assert_eq!(label.chars().count(), 16);
+    }
+
+    #[test]
+    fn file_info_populates_timestamps_from_getlastmodified() {
+        let item = DavItem {
+            path: "/report.txt".into(),
+            name: "report.txt".into(),
+            is_dir: false,
+            size: Some(42),
+            modified: Some("Sun, 06 Nov 1994 08:49:37 GMT".into()),
+            content_type: None,
+            etag: None,
+        };
+        let info = file_info_with_size(&item, 42);
+        // 1994-11-06 08:49:37 UTC in FILETIME (100ns since 1601).
+        let expected = 124_285_853_770_000_000;
+        assert_eq!(info.creation_time, expected);
+        assert_eq!(info.last_access_time, expected);
+        assert_eq!(info.last_write_time, expected);
+        assert_eq!(info.change_time, expected);
+    }
+
+    #[test]
+    fn file_info_without_modified_time_keeps_zero_timestamps() {
+        let item = DavItem {
+            path: "/new.txt".into(),
+            name: "new.txt".into(),
+            is_dir: false,
+            size: Some(0),
+            modified: None,
+            content_type: None,
+            etag: None,
+        };
+        let info = file_info_with_size(&item, 0);
+        assert_eq!(info.creation_time, 0);
+        assert_eq!(info.last_write_time, 0);
     }
 }

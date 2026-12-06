@@ -6,6 +6,7 @@
 
 mod client;
 mod error;
+mod http_date;
 mod model;
 mod path;
 mod xml;
@@ -18,3 +19,6 @@ pub use path::{join, parent};
 // Used by the optional WinFsp backend only.
 #[cfg(feature = "winfsp")]
 pub use path::{file_name, normalize};
+
+#[cfg(feature = "winfsp")]
+pub(crate) use http_date::parse_filetime;
