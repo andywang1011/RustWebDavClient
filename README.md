@@ -13,9 +13,62 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 - 配置保存在程序同目录的 `connections.json`，密码和令牌使用 Windows DPAPI 加密。
 - 图形界面单实例运行：重复启动时第二个进程会静默退出，避免多窗口各自连接同一服务。
 - 运行日志写入 `%USERPROFILE%\.RustWebDavClient\logs\YYYYMMDD.log`，便于排查挂载与写回问题；「服务」菜单中的「打开日志」可直接打开该文件夹。
-- 界面文案、错误前缀与后台日志通过 cpui 的 Fluent i18n 管理，当前提供简体中文（`locales/zh-CN/app.ftl`）。
+- 界面文案、错误前缀与后台日志通过 cpui 的 Fluent i18n 管理，提供简体中文（`locales/zh-CN/app.ftl`）与英文（`locales/en-US/app.ftl`），可在菜单中切换。
 
 默认构建不包含 WinFsp 网络磁盘功能，仅提供 GUI 与文件浏览能力；启用 `winfsp` feature 后才可挂载网络磁盘。
+
+## 项目优点
+
+以下数据来自实际构建产物与运行测量（2026-12-07，Windows x64，Release 构建；GUI 启动 4 秒后采样，挂载进程在盘符可用后采样）：
+
+| 指标 | GUI 进程（空闲） | 挂载进程（`--mount`） | 守护进程（`--autostart`） |
+| --- | --- | --- | --- |
+| exe 体积 | 9,356,288 字节（约 8.9 MiB，默认版） | 9,750,016 字节（约 9.3 MiB，WinFsp 版） | 同挂载进程 |
+| 工作集（Working Set） | 24.4 MB（默认版）/ 24.5 MB（WinFsp 版） | 17.4 MB | 12.6 MB |
+| 私有字节（Private Bytes） | 5.1 MB | 4.6 MB | 3.0 MB |
+| 句柄 / 线程数 | 249 / 10 | 188 / 13 | 150 / 1 |
+
+三种进程的职责是分离的：GUI 只在前台运行时占用内存；每个挂载点由一个独立进程承载；只有开启自动挂载时才有常驻守护进程，且它本身极轻（约 3 MB 私有字节），负责在网络恢复或子进程崩溃时重新挂载。
+
+- **程序小**：单个 exe 约 9 MB，不需要安装器，复制到任意目录即可运行；配置文件放在 exe 同目录，便于绿色部署和多机携带。
+- **运行时依赖少**：导入表只含 Windows 系统 DLL 与 MSVC 运行库（`VCRUNTIME140.dll`、`api-ms-win-crt-*`），不需要 Python、.NET、Java 或 Node.js 运行时。WinFsp 版对 `winfsp-x64.dll` 使用延迟加载——不挂载网络磁盘时不会加载该 DLL，仅浏览文件时无需安装 WinFsp。
+- **内存占用低**：GUI 空闲时私有提交内存约 5 MB，工作集约 24 MB；工作集包含与系统共享的 DLL 页面，私有字节才是进程独占的提交内存。
+- **无 GPU 依赖**：GUI 基于 cpui 即时模式框架，CPU 渲染，在远程桌面、虚拟机等无显卡加速环境下同样可用。
+- **按需常驻**：只有开启自动挂载时才注册常驻守护进程；仅做文件浏览不会产生额外后台进程。
+
+上表可用以下方式自行复测：
+
+```powershell
+# GUI 进程：直接启动，无参数
+$p = Start-Process -FilePath .\target\release\RustWebDavClient.exe -PassThru
+Start-Sleep -Seconds 4
+$p.Refresh()
+[pscustomobject]@{
+    WorkingSetMB   = [math]::Round($p.WorkingSet64 / 1MB, 1)
+    PrivateBytesMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
+}
+Stop-Process -Id $p.Id -Force
+
+# 守护进程
+$d = Start-Process -FilePath .\target\release\RustWebDavClient.exe -ArgumentList '--autostart' -PassThru
+Start-Sleep -Seconds 5
+$d.Refresh()
+[pscustomobject]@{
+    WorkingSetMB   = [math]::Round($d.WorkingSet64 / 1MB, 1)
+    PrivateBytesMB = [math]::Round($d.PrivateMemorySize64 / 1MB, 1)
+}
+Stop-Process -Id $d.Id -Force
+
+# 挂载进程：需先在 GUI 中配置好一个 WebDAV 服务并记下其 id
+$m = Start-Process -FilePath .\target\release\RustWebDavClient.exe -ArgumentList '--mount','Z:','--profile','<服务 id>' -PassThru
+Start-Sleep -Seconds 6
+$m.Refresh()
+[pscustomobject]@{
+    WorkingSetMB   = [math]::Round($m.WorkingSet64 / 1MB, 1)
+    PrivateBytesMB = [math]::Round($m.PrivateMemorySize64 / 1MB, 1)
+}
+Stop-Process -Id $m.Id -Force
+```
 
 ## 构建指南
 
