@@ -11,7 +11,7 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 - 通过 WinFsp 将 WebDAV 服务挂载为 Windows 网络磁盘，并支持写入回传。
 - 服务级「自动挂载」与全局「开机挂载」，由常驻守护进程负责崩溃恢复。
 - 配置保存在程序同目录的 `connections.json`，密码和令牌使用 Windows DPAPI 加密。
-- 运行日志写入程序同目录的 `logs\YYYYMMDD.log`，便于排查挂载与写回问题。
+- 运行日志写入 `%USERPROFILE%\.RustWebDavClient\logs\YYYYMMDD.log`，便于排查挂载与写回问题；「服务」菜单中的「打开日志」可直接打开该文件夹。
 - 界面文案、错误前缀与后台日志通过 cpui 的 Fluent i18n 管理，当前提供简体中文（`locales/zh-CN/app.ftl`）。
 
 默认构建不包含 WinFsp 网络磁盘功能，仅提供 GUI 与文件浏览能力；启用 `winfsp` feature 后才可挂载网络磁盘。
@@ -69,7 +69,7 @@ cargo build --release
 4. 工具栏「开机挂载」用于注册或删除登录自启项，状态由配置中的 `autostart_enabled` 决定。
 5. 主动卸载某个服务会同时关闭它的「自动挂载」开关；要恢复自动挂载，需要重新打开该开关。
 
-配置文件 `connections.json` 位于 exe 同目录，便于绿色便携部署。密码和 Bearer 令牌以 `enc:<hex>` 形式加密保存，绑定当前 Windows 用户。日志位于 exe 同目录的 `logs` 文件夹。
+配置文件 `connections.json` 位于 exe 同目录，便于绿色便携部署。密码和 Bearer 令牌以 `enc:<hex>` 形式加密保存，绑定当前 Windows 用户。日志位于用户目录的 `%USERPROFILE%\.RustWebDavClient\logs` 文件夹。
 
 ### WinFsp 要求
 

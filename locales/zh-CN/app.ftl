@@ -73,6 +73,7 @@ status-autostart-failed = 开机自动挂载失败：{ $error }
 menu-services = 服务
 menu-add-service = 添加服务…
 menu-refresh-status = 刷新状态
+menu-open-logs = 打开日志
 menu-back-to-services = 返回服务列表
 menu-disconnect = 断开连接
 menu-actions = 操作

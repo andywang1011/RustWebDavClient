@@ -1,7 +1,8 @@
 //! Unified date-rotated logging shared by every process of the application.
 //!
 //! All diagnostics — GUI, headless autostart supervisor and mount children —
-//! append to `<exe dir>\logs\YYYYMMDD.log`. Two mechanisms make this safe:
+//! append to `%USERPROFILE%\.RustWebDavClient\logs\YYYYMMDD.log`. Two
+//! mechanisms make this safe:
 //!
 //! * **Date rotation**: the file name is recomputed from the *local* clock on
 //!   every write and the file handle is never cached. A long-lived mount
@@ -33,10 +34,12 @@ pub const TAG_WRITEBACK: &str = "WRITEBACK";
 
 const INFINITE: u32 = u32::MAX;
 
-/// FNV-1a over the exe path so separate installations never share a lock.
-fn mutex_name(exe: &Path) -> Vec<u16> {
+/// FNV-1a over the log directory so every process writing the same log shares
+/// one lock. All installations now converge on `%USERPROFILE%`, so keying by
+/// exe path would let two copies append to the same file with different locks.
+fn mutex_name(dir: &Path) -> Vec<u16> {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in exe.to_string_lossy().to_lowercase().bytes() {
+    for byte in dir.to_string_lossy().to_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -50,8 +53,8 @@ struct ProcessMutex {
 }
 
 impl ProcessMutex {
-    fn acquire(exe: &Path) -> Option<Self> {
-        let name = mutex_name(exe);
+    fn acquire(dir: &Path) -> Option<Self> {
+        let name = mutex_name(dir);
         let handle =
             unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) }.ok()?;
         let wait = unsafe { WaitForSingleObject(handle, INFINITE) };
@@ -78,11 +81,24 @@ fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("RustWebDavClient.exe"))
 }
 
+/// Resolve the log directory from `%USERPROFILE%`, taking the profile as a
+/// parameter so the mapping is testable. Falls back to `<exe dir>\logs` when
+/// USERPROFILE is missing, keeping diagnostics available in stripped-down
+/// environments (services, tests).
+fn log_dir_from(profile: Option<&OsStr>) -> PathBuf {
+    match profile.filter(|value| !value.is_empty()) {
+        Some(profile) => PathBuf::from(profile)
+            .join(".RustWebDavClient")
+            .join("logs"),
+        None => exe_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("logs"),
+    }
+}
+
 fn log_dir() -> PathBuf {
-    exe_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("logs")
+    log_dir_from(std::env::var_os("USERPROFILE").as_deref())
 }
 
 /// `2026-12-05 21:06:29.123` in local time, for the line prefix.
@@ -121,7 +137,7 @@ fn write_line(dir: &Path, st: &SYSTEMTIME, tag: &str, content: &str) {
 /// Core writer, overridable `dir` keeps the rotation logic testable without
 /// touching the real log directory.
 fn append_to(dir: &Path, tag: &str, content: &str) {
-    let Some(_guard) = ProcessMutex::acquire(&exe_path()) else {
+    let Some(_guard) = ProcessMutex::acquire(dir) else {
         return;
     };
     // Resolve the date *inside* the lock and after every wait: midnight may
@@ -139,7 +155,12 @@ pub fn append(tag: &str, content: &str) {
 #[cfg(feature = "winfsp")]
 pub fn current_log_path() -> PathBuf {
     let st = unsafe { GetLocalTime() };
-    log_dir().join(file_name(&st))
+    logs_dir().join(file_name(&st))
+}
+
+/// Log directory exposed for the GUI's "open logs folder" action.
+pub fn logs_dir() -> PathBuf {
+    log_dir()
 }
 
 #[cfg(test)]
@@ -171,21 +192,30 @@ mod tests {
     }
 
     #[test]
-    fn log_dir_sits_next_to_executable() {
-        let dir = log_dir();
+    fn log_dir_uses_profile_when_available() {
+        let dir = log_dir_from(Some(OsStr::new(r"C:\Users\Alice")));
+        assert_eq!(dir, PathBuf::from(r"C:\Users\Alice\.RustWebDavClient\logs"));
+    }
+
+    #[test]
+    fn log_dir_falls_back_to_exe_dir_without_profile() {
+        let dir = log_dir_from(None);
         assert_eq!(dir.file_name().and_then(OsStr::to_str), Some("logs"));
         assert_eq!(dir.parent(), exe_path().parent());
     }
 
     #[test]
-    fn mutex_name_is_stable_and_exe_specific() {
-        let a = mutex_name(Path::new(r"C:\App\RustWebDavClient.exe"));
-        let b = mutex_name(Path::new(r"C:\App\RustWebDavClient.exe"));
-        let c = mutex_name(Path::new(r"D:\Other\RustWebDavClient.exe"));
+    fn mutex_name_is_stable_and_dir_specific() {
+        let a = mutex_name(Path::new(r"C:\Users\Alice\.RustWebDavClient\logs"));
+        let b = mutex_name(Path::new(r"C:\Users\Alice\.RustWebDavClient\logs"));
+        let c = mutex_name(Path::new(r"C:\Users\Bob\.RustWebDavClient\logs"));
         assert_eq!(a, b);
         assert_ne!(a, c);
         // Windows paths are case-insensitive.
-        assert_eq!(a, mutex_name(Path::new(r"C:\APP\RUSTWEBDAVCLIENT.EXE")));
+        assert_eq!(
+            a,
+            mutex_name(Path::new(r"C:\USERS\ALICE\.RUSTWEBDAVCLIENT\LOGS"))
+        );
     }
 
     #[test]

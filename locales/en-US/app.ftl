@@ -73,6 +73,7 @@ status-autostart-failed = Logon auto-mount failed: { $error }
 menu-services = Services
 menu-add-service = Add service…
 menu-refresh-status = Refresh status
+menu-open-logs = Open logs
 menu-back-to-services = Back to services
 menu-disconnect = Disconnect
 menu-actions = Actions

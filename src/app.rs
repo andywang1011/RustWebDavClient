@@ -1155,6 +1155,9 @@ impl ClientApp {
                 if ui.menu_item(t!("menu-refresh-status")).clicked() {
                     self.refresh_requested = true;
                 }
+                if ui.menu_item(t!("menu-open-logs")).clicked() {
+                    open_logs_folder();
+                }
                 ui.menu_separator();
                 if ui
                     .menu_item(t!("menu-back-to-services"))
@@ -2257,6 +2260,28 @@ fn open_releases_page() {
             None,
             PCWSTR(operation.as_ptr()),
             PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Open the log folder in Explorer. The directory may not exist yet on a
+/// fresh install, so create it first; a failure is cosmetic and ignored.
+fn open_logs_folder() {
+    let dir = crate::logging::logs_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let operation: Vec<u16> = "explore\0".encode_utf16().collect();
+    let mut path: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+    path.push(0);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(path.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
