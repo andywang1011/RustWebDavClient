@@ -21,12 +21,12 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 
 以下数据来自实际构建产物与运行测量（2026-12-07，Windows x64，Release 构建；GUI 启动 4 秒后采样，挂载进程在盘符可用后采样）：
 
-| 指标 | GUI 进程（空闲） | 挂载进程（`--mount`） | 守护进程（`--autostart`） |
-| --- | --- | --- | --- |
-| exe 体积 | 9,356,288 字节（约 8.9 MiB，默认版） | 9,750,016 字节（约 9.3 MiB，WinFsp 版） | 同挂载进程 |
-| 工作集（Working Set） | 24.4 MB（默认版）/ 24.5 MB（WinFsp 版） | 17.4 MB | 12.6 MB |
-| 私有字节（Private Bytes） | 5.1 MB | 4.6 MB | 3.0 MB |
-| 句柄 / 线程数 | 249 / 10 | 188 / 13 | 150 / 1 |
+| 指标                  | GUI 进程（空闲）                      | 挂载进程（挂载） | 守护进程（`--autostart`） |
+| ------------------- | ------------------------------- | -------- | ------------------- |
+| exe 体积              | 约 8.9 MB                        | 约 9.3 MB | 同挂载进程               |
+| 工作集（Working Set）    | 24.4 MB（默认版）/ 24.5 MB（WinFsp 版） | 17.4 MB  | 12.6 MB             |
+| 私有字节（Private Bytes） | 5.1 MB                          | 4.6 MB   | 3.0 MB              |
+| 句柄 / 线程数            | 249 / 10                        | 188 / 13 | 150 / 1             |
 
 三种进程的职责是分离的：GUI 只在前台运行时占用内存；每个挂载点由一个独立进程承载；只有开启自动挂载时才有常驻守护进程，且它本身极轻（约 3 MB 私有字节），负责在网络恢复或子进程崩溃时重新挂载。
 
@@ -35,40 +35,6 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 - **内存占用低**：GUI 空闲时私有提交内存约 5 MB，工作集约 24 MB；工作集包含与系统共享的 DLL 页面，私有字节才是进程独占的提交内存。
 - **无 GPU 依赖**：GUI 基于 cpui 即时模式框架，CPU 渲染，在远程桌面、虚拟机等无显卡加速环境下同样可用。
 - **按需常驻**：只有开启自动挂载时才注册常驻守护进程；仅做文件浏览不会产生额外后台进程。
-
-上表可用以下方式自行复测：
-
-```powershell
-# GUI 进程：直接启动，无参数
-$p = Start-Process -FilePath .\target\release\RustWebDavClient.exe -PassThru
-Start-Sleep -Seconds 4
-$p.Refresh()
-[pscustomobject]@{
-    WorkingSetMB   = [math]::Round($p.WorkingSet64 / 1MB, 1)
-    PrivateBytesMB = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
-}
-Stop-Process -Id $p.Id -Force
-
-# 守护进程
-$d = Start-Process -FilePath .\target\release\RustWebDavClient.exe -ArgumentList '--autostart' -PassThru
-Start-Sleep -Seconds 5
-$d.Refresh()
-[pscustomobject]@{
-    WorkingSetMB   = [math]::Round($d.WorkingSet64 / 1MB, 1)
-    PrivateBytesMB = [math]::Round($d.PrivateMemorySize64 / 1MB, 1)
-}
-Stop-Process -Id $d.Id -Force
-
-# 挂载进程：需先在 GUI 中配置好一个 WebDAV 服务并记下其 id
-$m = Start-Process -FilePath .\target\release\RustWebDavClient.exe -ArgumentList '--mount','Z:','--profile','<服务 id>' -PassThru
-Start-Sleep -Seconds 6
-$m.Refresh()
-[pscustomobject]@{
-    WorkingSetMB   = [math]::Round($m.WorkingSet64 / 1MB, 1)
-    PrivateBytesMB = [math]::Round($m.PrivateMemorySize64 / 1MB, 1)
-}
-Stop-Process -Id $m.Id -Force
-```
 
 ## 构建指南
 
@@ -113,11 +79,11 @@ cargo build --release
 
 程序版本（exe 文件属性中的「文件版本 / 产品版本」和「关于」对话框中的版本）跟随 Git tag，不需要手动修改 `Cargo.toml`：
 
-| 构建方式 | 版本来源 |
-| --- | --- |
+| 构建方式                    | 版本来源                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------ |
 | 本地 `.\build-winfsp.ps1` | 脚本读取当前 HEAD 上的 `vMAJOR.MINOR.PATCH` tag，临时写入 `Cargo.toml` 后构建，结束自动还原；HEAD 无版本 tag 时用 `Cargo.toml` 的原版本 |
-| 直接 `cargo build` | 始终使用 `Cargo.toml` 的 `version`（不读取 git tag） |
-| GitHub Actions | 触发构建的 `v*` tag（去掉 `v` 前缀）经 `RUSTWEBDAVCLIENT_VERSION` 注入；手动触发时用 `Cargo.toml` 的版本 |
+| 直接 `cargo build`        | 始终使用 `Cargo.toml` 的 `version`（不读取 git tag）                                                             |
+| GitHub Actions          | 触发构建的 `v*` tag（去掉 `v` 前缀）经 `RUSTWEBDAVCLIENT_VERSION` 注入；手动触发时用 `Cargo.toml` 的版本                       |
 
 要点：
 
@@ -151,13 +117,13 @@ cargo build --release
 
 程序没有控制台窗口，结果与错误通过 cpui 弹窗显示，详细信息写入日志。
 
-| 参数 | 说明 |
-| --- | --- |
-| 无参数 | 启动图形界面 |
-| `--mount <盘符> [--profile <id>]` | 挂载为网络磁盘；不指定 `--profile` 时使用最后保存的连接 |
-| `--autostart` | 启动无窗口常驻守护，供自启项调用；会等待网络就绪并守护所有开启自动挂载的服务 |
-| `--install-task` | 注册登录时自动运行 |
-| `--uninstall-task` | 删除登录时自动运行项 |
+| 参数                              | 说明                                     |
+| ------------------------------- | -------------------------------------- |
+| 无参数                             | 启动图形界面                                 |
+| `--mount <盘符> [--profile <id>]` | 挂载为网络磁盘；不指定 `--profile` 时使用最后保存的连接     |
+| `--autostart`                   | 启动无窗口常驻守护，供自启项调用；会等待网络就绪并守护所有开启自动挂载的服务 |
+| `--install-task`                | 注册登录时自动运行                              |
+| `--uninstall-task`              | 删除登录时自动运行项                             |
 
 示例：
 
