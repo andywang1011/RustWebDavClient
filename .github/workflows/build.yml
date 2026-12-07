@@ -23,7 +23,7 @@ jobs:
     # `windows-latest` image rolls forward.
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -36,11 +36,34 @@ jobs:
           key: winfsp
 
       # Sets INCLUDE / LIB / PATH for link.exe, rc.exe and cvtres.exe without
-      # hardcoding a Visual Studio edition.
+      # hardcoding a Visual Studio edition or depending on a third-party
+      # action. vcvarsall.bat's env only lives in its own process, so diff the
+      # environment before/after and export the changes via GITHUB_ENV for all
+      # subsequent steps.
       - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio installation not found on runner' }
+          $vcvarsall = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (-not (Test-Path $vcvarsall)) { throw "vcvarsall.bat not found at $vcvarsall" }
+
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+
+          $dump = cmd /c "`"$vcvarsall`" x64 >nul 2>&1 && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvarsall.bat x64 failed' }
+
+          foreach ($line in $dump) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              $name, $value = $Matches[1], $Matches[2]
+              if (-not $before.ContainsKey($name) -or $before[$name] -cne $value) {
+                "$name=$value" >> $env:GITHUB_ENV
+              }
+            }
+          }
+          Write-Host 'MSVC environment exported (PATH/INCLUDE/LIB/LIBPATH)'
 
       # winfsp-sys uses bindgen, which needs libclang.dll at build time.
       # The runner ships LLVM; locate it and export LIBCLANG_PATH.
@@ -110,7 +133,7 @@ jobs:
           Get-ChildItem $stage | Select-Object Name, Length
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: RustWebDavClient
           path: artifact/
@@ -124,7 +147,7 @@ jobs:
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: RustWebDavClient.zip
           generate_release_notes: true
