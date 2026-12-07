@@ -142,6 +142,45 @@ pub(crate) fn pending_names(dir: &Path) -> Option<HashSet<String>> {
     )
 }
 
+/// What a service's staged data occupies on disk.
+///
+/// Counts spool files only: `origin.json` and `pending.json` are bookkeeping,
+/// a few hundred bytes that would make every card look non-empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Sum the spool files of one service, including its direct-write buffers.
+///
+/// Both directories are read without locking: a file appearing between the
+/// two calls at worst shifts the number by one upload, and the value is only
+/// ever displayed.
+pub(crate) fn usage(dir: &Path) -> Usage {
+    let mut usage = Usage::default();
+    for folder in [dir.to_path_buf(), txn_dir(dir)] {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_spool_name(&name) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            usage.files += 1;
+            usage.bytes += meta.len();
+        }
+    }
+    usage
+}
+
 /// Create or validate the service directory.
 ///
 /// A directory created for a different endpoint or username is removed and
@@ -695,6 +734,24 @@ mod tests {
         // sweep instead of deleting every buffer in the directory.
         fs::write(root.join("pending.json"), b"[{\"path\":").unwrap();
         assert_eq!(pending_names(&root), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_counts_spool_files_and_their_buffers() {
+        let root = temp_root("usage");
+        assert_eq!(usage(&root), Usage::default());
+        let queued = reserve_spool(&root, "/a.txt").unwrap();
+        fs::write(&queued, b"12345").unwrap();
+        let txn = txn_dir(&root);
+        fs::create_dir_all(&txn).unwrap();
+        let buffer = reserve_spool(&txn, "/b.txt").unwrap();
+        fs::write(&buffer, b"123").unwrap();
+        // Bookkeeping files sit beside the uploads and must not be counted.
+        fs::write(root.join("origin.json"), b"{}").unwrap();
+        fs::write(root.join("pending.json"), b"[]").unwrap();
+
+        assert_eq!(usage(&root), Usage { files: 2, bytes: 8 });
         let _ = fs::remove_dir_all(&root);
     }
 

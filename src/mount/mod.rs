@@ -144,6 +144,35 @@ pub fn request_cache_refresh(_profile_id: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What one service has staged on disk, for the card and the edit form.
+///
+/// `files` counts spool files (queued uploads and direct-write buffers), not
+/// the queue metadata, so a service with nothing staged reads as zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Read the staged size of one service.
+///
+/// The GUI calls this on a slow tick, never per frame: it walks two small
+/// directories per service.
+#[cfg(feature = "winfsp")]
+pub fn service_cache_usage(profile: &ConnectionProfile) -> CacheUsage {
+    let dir = spool::service_dir(&spool::service_root(), &profile.id);
+    let usage = spool::usage(&dir);
+    CacheUsage {
+        files: usage.files,
+        bytes: usage.bytes,
+    }
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn service_cache_usage(_profile: &ConnectionProfile) -> CacheUsage {
+    CacheUsage::default()
+}
+
 /// Reclaim what an unmount leaves behind.
 ///
 /// A mount process sweeps its own leftovers on the next start, so a service

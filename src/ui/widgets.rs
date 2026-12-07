@@ -41,6 +41,22 @@ pub fn badge(
     response
 }
 
+/// The staged-size pill that sits left of the status badge.
+///
+/// It reuses the badge shape and the neutral tone on purpose: the head row
+/// then reads as one group of two equal pills, and only the right-hand one
+/// carries a state. The hint spells out the file count, which the pill itself
+/// leaves out so it stays narrow.
+pub fn cache_pill(ui: &mut Ui<'_>, label: &str, hint: &str) -> Response {
+    badge(
+        ui,
+        BadgeTone::Neutral,
+        IconName::HardDrive,
+        label,
+        Some(hint),
+    )
+}
+
 /// A full-width message strip: tinted background, warning icon, a line of
 /// explanatory text and a single secondary action at the end.
 ///

@@ -16,12 +16,12 @@ use windows::core::PCWSTR;
 
 use crate::config::{self, Config, ThemeChoice};
 use crate::mount::{
-    self,
+    self, CacheUsage,
     status::{self as mount_status, MountState, MountStatus},
 };
 use crate::task;
 use crate::ui::theme::{BadgeTone, failed_border};
-use crate::ui::widgets::{badge, banner, kv};
+use crate::ui::widgets::{badge, banner, cache_pill, kv};
 use crate::webdav::{
     AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory,
     format_chinese_datetime, join, parent,
@@ -56,6 +56,13 @@ const MOUNT_PENDING: Duration = Duration::from_secs(15);
 /// racing that release with a mount that would then fail on "letter in use".
 const UNMOUNT_PENDING: Duration = Duration::from_millis(1500);
 
+/// How often the staged size of every service is re-read.
+///
+/// It walks two directories per service, so it runs on its own slow tick
+/// rather than with the one-second status scan. Only a display value depends
+/// on it, and a few seconds of staleness is invisible.
+const CACHE_USAGE_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Project releases page, linked from the About dialog.
 const RELEASES_URL: &str = "https://github.com/andywang1011/RustWebDavClient/releases";
 
@@ -65,6 +72,24 @@ include!(concat!(env!("OUT_DIR"), "/version.rs"));
 /// A settle deadline is active while `now` is still before it.
 fn is_settling(until: Option<Instant>, now: Instant) -> bool {
     until.is_some_and(|deadline| now < deadline)
+}
+
+/// Bytes as a one-decimal size in the largest unit that keeps it under 1024.
+///
+/// The unit stays ASCII in both languages, so the number is the only thing the
+/// locale could change and the card reads the same width either way.
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
 
 /// Poll interval for the current frame: fast during a settle window, slow
@@ -329,6 +354,10 @@ pub struct ClientApp {
     probing: HashSet<String>,
     /// Mounts and unmounts this window started and has not seen finish yet.
     pending_ops: HashMap<String, Pending>,
+    /// Staged size per service, refreshed on a slow tick for the cards and the
+    /// edit form.
+    cache_usage: HashMap<String, CacheUsage>,
+    last_usage_scan: Option<Instant>,
     last_scan: Option<Instant>,
     last_supervisor_check: Option<Instant>,
     refresh_requested: bool,
@@ -423,6 +452,8 @@ impl ClientApp {
             reachability: HashMap::new(),
             probing: HashSet::new(),
             pending_ops: HashMap::new(),
+            cache_usage: HashMap::new(),
+            last_usage_scan: None,
             last_scan: None,
             last_supervisor_check: None,
             refresh_requested: false,
@@ -522,6 +553,9 @@ impl ClientApp {
         self.view = View::Edit;
         self.status = t!("status-edit-service", name = &self.form.display_name()).to_string();
         self.prepare_drive_choices();
+        // The form shows how much this service has staged; read it now rather
+        // than up to five seconds later.
+        self.scan_cache_usage();
     }
 
     fn browse_service(&mut self, id: &str) {
@@ -593,6 +627,7 @@ impl ClientApp {
         self.pending_ops.remove(id);
         self.mount_states.remove(id);
         self.failures.remove(id);
+        self.cache_usage.remove(id);
         self.status = t!("status-deleted", name = &removed.display_name()).to_string();
     }
 
@@ -1040,10 +1075,17 @@ impl ClientApp {
             .map(|status| (status.profile_id.clone(), status))
             .collect();
         let now: HashSet<String> = self.mount_states.keys().cloned().collect();
+        let mut swept = false;
         for id in previous.difference(&now) {
             if let Some(profile) = self.config.find_by_id(id) {
                 crate::mount::sweep_after_unmount(profile);
+                swept = true;
             }
+        }
+        if swept {
+            // The card should drop the size that was just reclaimed instead of
+            // showing it for another five seconds.
+            self.scan_cache_usage();
         }
         for (id, status) in &self.mount_states {
             if status.state == MountState::Failed {
@@ -1096,6 +1138,12 @@ impl ClientApp {
             // Runs on the scan cadence, not every frame: it reads queue files.
             self.apply_deferred_cache_modes();
         }
+        if self
+            .last_usage_scan
+            .is_none_or(|at| at.elapsed() >= CACHE_USAGE_INTERVAL)
+        {
+            self.scan_cache_usage();
+        }
         // Keep the supervisor alive while this GUI is open. Without this,
         // killing every RustWebDavClient.exe (supervisor included) leaves later
         // mounts unwatched until the next logon or GUI restart.
@@ -1106,6 +1154,22 @@ impl ClientApp {
             self.last_supervisor_check = Some(Instant::now());
             self.ensure_supervisor();
         }
+    }
+
+    /// Re-read the staged size of every configured service.
+    ///
+    /// Cheap enough for a five-second tick, too expensive for a frame: each
+    /// service costs two directory listings. Called again right after an
+    /// unmount sweep so the card drops the number it just reclaimed.
+    fn scan_cache_usage(&mut self) {
+        self.last_usage_scan = Some(Instant::now());
+        let usage = self
+            .config
+            .profiles
+            .iter()
+            .map(|profile| (profile.id.clone(), mount::service_cache_usage(profile)))
+            .collect();
+        self.cache_usage = usage;
     }
 
     /// Submit one reachability probe per opted-in service. `probing` prevents
@@ -1742,6 +1806,9 @@ impl ClientApp {
                 // Card grid: every service gets one card. The closures borrow
                 // only locals (never `self`), like the previous table did.
                 let selected = self.service_selected;
+                // Cloned so the card closures below borrow only locals, like
+                // the rest of this block.
+                let usage = self.cache_usage.clone();
                 let mut toggles: Vec<bool> = rows.iter().map(|row| row.auto_mount).collect();
                 let mut action: Option<(usize, RowAction)> = None;
                 let mut card_clicked: Option<usize> = None;
@@ -1787,7 +1854,10 @@ impl ClientApp {
                                 })
                                 .active(move |style| style.shadow(3, 1, theme.shadow))
                                 .children_with_response(|ui| {
-                                    // Head: brand icon, service name, state.
+                                    // Head: brand icon, service name, the staged
+                                    // size, then the state. The size pill is
+                                    // drawn at every value, zero included, so
+                                    // cards in one grid row keep one height.
                                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                                         ui.icon(IconName::Cloud).size(24).text_color(theme.accent);
                                         ui.text(&service.name)
@@ -1795,6 +1865,16 @@ impl ClientApp {
                                             .font_semibold()
                                             .truncate()
                                             .w_fill();
+                                        let cache =
+                                            usage.get(&service.id).copied().unwrap_or_default();
+                                        let size = format_bytes(cache.bytes);
+                                        let hint = t!(
+                                            "svc-cache-tooltip",
+                                            size = &size,
+                                            files = cache.files
+                                        )
+                                        .to_string();
+                                        cache_pill(ui, &size, &hint);
                                         let (tone, icon) = service.badge();
                                         badge(
                                             ui,
@@ -1811,15 +1891,14 @@ impl ClientApp {
                                         kv(ui, t!("svc-card-drive"), &service.drive, true);
                                         kv(ui, t!("svc-card-url"), &service.url, true);
                                     });
-                                    // Foot: the automatic-mount switch with the
-                                    // cache refresh beside it, trailing the
-                                    // switch on the same line. Refresh deliberately
-                                    // stays away from Mount: one drops cached
-                                    // listings, the other connects the drive, and
-                                    // the two must not be neighbours. The row keeps
-                                    // the small-control height whether or not the
-                                    // button is drawn, so a mounted card is exactly
-                                    // as tall as an unmounted one.
+                                    // Foot: the automatic-mount switch on the
+                                    // left, the cache refresh pushed to the far
+                                    // right. Refresh deliberately stays away
+                                    // from Mount: one drops cached listings, the
+                                    // other connects the drive. The row keeps the
+                                    // small-control height whether or not refresh
+                                    // is drawn, so a mounted card is exactly as
+                                    // tall as an unmounted one.
                                     ui.row()
                                         .w_fill()
                                         .h(theme.control_height_sm)
@@ -1849,7 +1928,7 @@ impl ClientApp {
                                             }
                                         });
                                     // The remaining actions wrap instead of
-                                    // clipping at the card edge.
+                                    // clipping at the card edge, delete last.
                                     ui.flow().w_fill().gap(6).children(|ui| {
                                         if ui
                                             .button(t!("svc-configure"))
@@ -2001,7 +2080,12 @@ impl ClientApp {
                                     t!("status-unmount-failed", error = &error).to_string();
                             }
                         }
-                        RowAction::Delete => self.pending_delete_profile = Some(id),
+                        RowAction::Delete => {
+                            self.pending_delete_profile = Some(id);
+                            // The dialog states how much goes with the service,
+                            // so read the size now instead of up to a tick late.
+                            self.scan_cache_usage();
+                        }
                     }
                 }
             }
@@ -2172,6 +2256,22 @@ impl ClientApp {
                     CacheMode::Full => t!("form-hint-cache-full").to_string(),
                 };
                 ui.text(cache_hint).muted().text_sm();
+                // What this service already holds, so the choice above is not
+                // made blind. A service that is not saved yet has no directory
+                // and therefore no line.
+                if let Some(usage) = self
+                    .cache_usage
+                    .get(&self.form.id)
+                    .filter(|usage| usage.files > 0)
+                {
+                    ui.text(t!(
+                        "form-hint-cache-usage",
+                        size = format_bytes(usage.bytes),
+                        files = usage.files
+                    ))
+                    .muted()
+                    .text_sm();
+                }
                 if let Some(wanted) = self.form.pending_cache_mode {
                     ui.text(t!("form-hint-cache-pending", mode = wanted.label()))
                         .muted()
@@ -2551,6 +2651,18 @@ impl ClientApp {
                 .title(t!("dlg-delete-service-title"))
                 .children(|ui| {
                     ui.text(t!("dlg-delete-service-body", name = &name));
+                    // The exact weight of the loss, when there is anything to
+                    // lose. The card already says it; here it answers "how
+                    // much", right before the click that cannot be undone.
+                    if let Some(usage) = self.cache_usage.get(&id).filter(|usage| usage.files > 0) {
+                        ui.text(t!(
+                            "dlg-delete-service-cache",
+                            size = format_bytes(usage.bytes),
+                            files = usage.files
+                        ))
+                        .muted()
+                        .text_sm();
+                    }
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
                         if ui
                             .button(t!("common-cancel"))
@@ -2874,8 +2986,8 @@ mod tests {
 
     use super::{
         ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, ServiceRow,
-        ServiceStatus, UNMOUNT_PENDING, View, is_settling, mounted_drive_path, probe_targets,
-        scan_interval,
+        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, is_settling, mounted_drive_path,
+        probe_targets, scan_interval,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
@@ -2960,6 +3072,21 @@ mod tests {
         assert_eq!(app.pending_ops.len(), 1);
         app.expire_pending(now + UNMOUNT_PENDING);
         assert!(app.pending_ops.is_empty());
+    }
+
+    #[test]
+    fn byte_sizes_stay_readable_at_every_scale() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GB");
+        // Beyond the last unit the number keeps growing instead of wrapping.
+        assert_eq!(
+            format_bytes(2048_u64 * 1024 * 1024 * 1024 * 1024),
+            "2048.0 TB"
+        );
     }
 
     #[test]
