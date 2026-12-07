@@ -16,6 +16,8 @@ pub use error::{DavError, ErrorCategory};
 pub use model::{AuthKind, ConnectionProfile, DavItem};
 pub use path::{join, parent};
 
+pub(crate) use http_date::format_chinese_datetime;
+
 // Used by the optional WinFsp backend only.
 #[cfg(feature = "winfsp")]
 pub use path::{file_name, normalize};

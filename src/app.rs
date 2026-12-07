@@ -20,7 +20,10 @@ use crate::mount::{
     status::{self as mount_status, MountState, MountStatus},
 };
 use crate::task;
-use crate::webdav::{AuthKind, ConnectionProfile, DavClient, DavItem, ErrorCategory, join, parent};
+use crate::webdav::{
+    AuthKind, ConnectionProfile, DavClient, DavItem, ErrorCategory, format_chinese_datetime, join,
+    parent,
+};
 use crate::worker::{Event, Job, ProbeFailure, Worker};
 
 /// How long to keep repainting after a mount/unmount request. The child
@@ -235,6 +238,9 @@ pub struct ClientApp {
     multi_selected: BTreeSet<usize>,
     filter: String,
     sort: Option<Sort>,
+    /// User-resized widths of the file table columns, in logical pixels.
+    /// Empty means "use the widths declared on each TableColumn".
+    browser_column_widths: Vec<f32>,
 
     // Operation status
     busy: Option<String>,
@@ -312,6 +318,7 @@ impl ClientApp {
             multi_selected: BTreeSet::new(),
             filter: String::new(),
             sort: None,
+            browser_column_widths: Vec::new(),
             busy: None,
             progress: None,
             status: t!("status-ready").to_string(),
@@ -1829,10 +1836,13 @@ impl ClientApp {
             let col_size = t!("browse-col-size").to_string();
             let col_modified = t!("browse-col-modified").to_string();
             let columns = [
-                TableColumn::new(&col_name).sortable(),
-                TableColumn::new(&col_type).w(96),
-                TableColumn::new(&col_size).w(100).align(Align::End),
-                TableColumn::new(&col_modified).w(180),
+                TableColumn::new(&col_name).sortable().resizable(),
+                TableColumn::new(&col_type).w(96).resizable(),
+                TableColumn::new(&col_size)
+                    .w(100)
+                    .align(Align::End)
+                    .resizable(),
+                TableColumn::new(&col_modified).w(180).resizable(),
             ];
             let visible: Vec<usize> = (0..self.items.len())
                 .filter(|&i| {
@@ -1843,14 +1853,19 @@ impl ClientApp {
                             .contains(&self.filter.to_lowercase())
                 })
                 .collect();
+            // Borrow the row data separately: `column_widths` already holds a
+            // mutable borrow of another field for the whole table lifetime.
+            let items = &self.items;
+            let chinese_time = cpui::i18n::language().as_deref() == Some("zh-CN");
 
             let table = ui
                 .table(&columns, visible.len())
                 .h_fill()
                 .selected(&mut self.selected)
                 .sort(&mut self.sort)
+                .column_widths(&mut self.browser_column_widths)
                 .show(|row, i| {
-                    let item = &self.items[visible[i]];
+                    let item = &items[visible[i]];
                     row.cell(|ui| {
                         ui.row().gap(8).children(|ui| {
                             ui.icon(if item.is_dir {
@@ -1870,9 +1885,19 @@ impl ClientApp {
                     row.text(format_size(item.size))
                         .mono()
                         .text_align(Align::End);
-                    row.text(item.modified.as_deref().unwrap_or("—"))
-                        .muted()
-                        .truncate();
+                    let modified = item.modified.as_deref().unwrap_or("");
+                    let modified = if chinese_time {
+                        format_chinese_datetime(modified).unwrap_or_else(|| modified.to_owned())
+                    } else {
+                        modified.to_owned()
+                    };
+                    row.text(if modified.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        modified
+                    })
+                    .muted()
+                    .truncate();
                 });
 
             if let Some(row) = table.activated()

@@ -5,6 +5,10 @@
 //! RFC 850 and asctime) plus ISO 8601 / RFC 3339, which together cover IIS,
 //! Apache, nginx, SharePoint and common NAS implementations.
 
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::Time::FileTimeToSystemTime;
+
 /// Seconds between the Windows FILETIME epoch (1601-01-01) and Unix epoch.
 const FILETIME_EPOCH_OFFSET: i64 = 11_644_473_600;
 const TICKS_PER_SECOND: i64 = 10_000_000;
@@ -18,6 +22,36 @@ pub(crate) fn parse_filetime(value: &str) -> Option<u64> {
         .checked_mul(TICKS_PER_SECOND)?
         .checked_add((nanos / 100) as i64)?;
     u64::try_from(ticks).ok()
+}
+
+/// Format a WebDAV timestamp as `YYYY-MM-DD HH:MM:SS` in the local time zone
+/// for the Chinese UI. Other languages keep the server's original string.
+/// `None` for malformed input so the caller can fall back to the raw value.
+pub(crate) fn format_chinese_datetime(value: &str) -> Option<String> {
+    let utc = parse_filetime(value)?;
+    let utc_time = FILETIME {
+        dwLowDateTime: utc as u32,
+        dwHighDateTime: (utc >> 32) as u32,
+    };
+    let mut local_time = FILETIME::default();
+    if unsafe { FileTimeToLocalFileTime(&utc_time, &mut local_time) }.is_err() {
+        return None;
+    }
+    let mut system_time = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&local_time, &mut system_time) }.is_err() {
+        return None;
+    }
+    Some(format_system_time(&system_time))
+}
+
+/// Format a `SYSTEMTIME` as `YYYY-MM-DD HH:MM:SS`. Kept separate from the
+/// Windows conversion so the layout is testable without depending on the
+/// machine's time zone.
+fn format_system_time(st: &SYSTEMTIME) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
 fn parse_unix(value: &str) -> Option<(i64, u32)> {
@@ -275,7 +309,7 @@ fn parse_month(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_filetime;
+    use super::{format_chinese_datetime, parse_filetime};
 
     /// Unix timestamp of `Sun, 06 Nov 1994 08:49:37 GMT` from RFC 9110.
     const RFC_SAMPLE_UNIX: i64 = 784_111_777;
@@ -327,6 +361,42 @@ mod tests {
             parse_filetime("Thu, 01 Jan 1970 00:00:00 GMT"),
             Some(expected(0))
         );
+    }
+
+    #[test]
+    fn formats_chinese_datetime_from_webdav_date() {
+        use windows::Win32::Foundation::SYSTEMTIME;
+
+        // The layout is independent of the machine's time zone.
+        let st = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 7,
+            wHour: 14,
+            wMinute: 5,
+            wSecond: 9,
+            ..Default::default()
+        };
+        assert_eq!(super::format_system_time(&st), "2026-12-07 14:05:09");
+
+        // Both RFC 9110 and ISO 8601 inputs convert to a well-formed local
+        // timestamp. The exact hour depends on the host time zone.
+        for value in ["Sun, 06 Nov 1994 08:49:37 GMT", "1994-11-06T08:49:37+08:00"] {
+            let formatted = format_chinese_datetime(value).expect("valid date");
+            assert_eq!(formatted.len(), 19, "input: {value:?}");
+            assert_eq!(&formatted[4..5], "-");
+            assert_eq!(&formatted[7..8], "-");
+            assert_eq!(&formatted[10..11], " ");
+            assert_eq!(&formatted[13..14], ":");
+            assert_eq!(&formatted[16..17], ":");
+        }
+    }
+
+    #[test]
+    fn chinese_datetime_rejects_malformed_values() {
+        for value in ["", "not a date", "1994-02-30T08:49:37Z"] {
+            assert_eq!(format_chinese_datetime(value), None, "input: {value:?}");
+        }
     }
 
     #[test]
