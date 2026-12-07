@@ -49,12 +49,30 @@ cargo build --release
 
 ### GitHub Actions 自动构建
 
-`.github/workflows/build.yml` 在推送到 `main`、PR、`v*` 标签或手动触发时构建。
+`.github/workflows/build.yml` 只在推送 `v*` 标签或手动触发时构建；普通 `main` 提交不会触发，避免浪费构建资源。
 
 - 运行器固定为 `windows-2022`（自带 VS 2022、Windows SDK 与 LLVM/libclang）。
 - 流程：格式检查 → clippy → 测试 → Release 构建 → 上传 artifact；`v*` 标签额外打包 zip 并发布 GitHub Release。
 - `build.rs` 会从 PATH 或常见的 VS/SDK 安装目录定位 `rc.exe` 与 `cvtres.exe`，本地 Build Tools 与 CI 上的 Enterprise 均可嵌入图标。
 - 下载的 artifact 解压后含 `RustWebDavClient.exe` 与 `winfsp-x64.dll`，须放在同一目录。
+
+### 版本号来源
+
+程序版本（exe 文件属性中的「文件版本 / 产品版本」和「关于」对话框中的版本）跟随 Git tag，不需要手动修改 `Cargo.toml`：
+
+| 构建方式 | 版本来源 |
+| --- | --- |
+| 本地 `.\build-winfsp.ps1` | 脚本读取当前 HEAD 上的 `vMAJOR.MINOR.PATCH` tag，临时写入 `Cargo.toml` 后构建，结束自动还原；HEAD 无版本 tag 时用 `Cargo.toml` 的原版本 |
+| 直接 `cargo build` | 始终使用 `Cargo.toml` 的 `version`（不读取 git tag） |
+| GitHub Actions | 触发构建的 `v*` tag（去掉 `v` 前缀）经 `RUSTWEBDAVCLIENT_VERSION` 注入；手动触发时用 `Cargo.toml` 的版本 |
+
+要点：
+
+- tag 必须精确指向当前 HEAD（`git tag --points-at HEAD`），普通提交不会继承邻近旧 tag 的版本。
+- 版本同时写入 Windows VERSIONINFO 和「关于」对话框，两处始终一致；`Cargo` 的 `Compiling rustwebdavclient vX` 行也显示同一版本。
+- 本地示例：在目标提交执行 `git tag v0.1.5` 后运行 `.\build-winfsp.ps1`，产出的 exe 版本即为 `0.1.5`；切走或删除 tag 后重建会回到 `Cargo.toml` 版本。
+- `build-winfsp.ps1` 打印 `Building version`（含来源）和构建后从 exe 读取的 `Embedded version`，两者应一致；脚本会临时改写 `Cargo.toml` 与 `Cargo.lock` 并在 `finally` 中还原，不会留下工作区改动。
+- 发布时推送 tag（如 `git push origin v0.1.5`）即触发 Actions 构建并创建对应的 GitHub Release。
 
 ## 使用方法
 

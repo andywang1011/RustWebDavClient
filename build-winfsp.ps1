@@ -91,6 +91,44 @@ if ($libclangDll) {
 
 # This script lives at the project root, so $PSScriptRoot is the root.
 $projectRoot = $PSScriptRoot
+
+# Resolve the version from the exact tag on HEAD, falling back to the
+# manifest. The result is injected into Cargo.toml for the duration of the
+# build so Cargo's own output, CARGO_PKG_VERSION, VERSIONINFO and the About
+# dialog all report the same value. The manifest and lock file are restored
+# afterwards, so the working tree is never left dirty.
+function Get-ResolvedVersion {
+    param([string]$Root)
+
+    # Exact version-shaped tag on HEAD. An untagged commit keeps the version
+    # declared in Cargo.toml.
+    try {
+        $tags = & git -C $Root tag --points-at HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $tags) {
+            foreach ($t in $tags) {
+                $core = $t -replace '^v', ''
+                $numeric = ($core -split '[-+]')[0]
+                if ($numeric -match '^\d+\.\d+\.\d+$') {
+                    return @{ Version = $core; Source = "tag $t" }
+                }
+            }
+        }
+    } catch {
+        # git unavailable or not a repository — fall through to Cargo.toml.
+    }
+
+    # Fallback to the manifest version.
+    $manifest = Join-Path $Root 'Cargo.toml'
+    if (Test-Path $manifest) {
+        foreach ($line in (Get-Content $manifest)) {
+            if ($line -match '^version\s*=\s*"([^"]+)"') {
+                return @{ Version = $Matches[1]; Source = 'Cargo.toml' }
+            }
+        }
+    }
+    return @{ Version = 'unknown'; Source = 'fallback' }
+}
+
 # Accept `build` (default), `test` or `clippy` as the first argument so the
 # whole verification loop uses the same MSVC environment.
 $command = 'build'
@@ -132,15 +170,51 @@ if ($profileDir -eq 'release' -and -not $explicitRelease) {
 }
 $env:WINFSP_DLL_OUTPUT_PATH = Join-Path $projectRoot "target\$profileDir"
 
+$manifestPath = Join-Path $projectRoot 'Cargo.toml'
+$lockPath = Join-Path $projectRoot 'Cargo.lock'
+$manifestBackup = $null
+$lockBackup = $null
+$exitCode = 0
+
 Push-Location $projectRoot
 try {
+    $resolved = Get-ResolvedVersion -Root $projectRoot
+
+    # Inject the tag version into the manifest before building. Cargo then
+    # derives everything from CARGO_PKG_VERSION: its own `Compiling ... vX`
+    # line, build.rs's VERSIONINFO and the generated APP_VERSION constant.
+    # Back up both files because cargo also rewrites the lock file's package
+    # version; they are restored in `finally` so git never sees a change.
+    $manifestBackup = Get-Content $manifestPath -Raw
+    if (Test-Path $lockPath) { $lockBackup = Get-Content $lockPath -Raw }
+    $patched = $manifestBackup -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$($resolved.Version)`""
+    [System.IO.File]::WriteAllText($manifestPath, $patched)
+
+    Write-Host "Building version: $($resolved.Version) (from $($resolved.Source))"
     $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
     $ErrorActionPreference = 'Continue'
     & $cargoExe $command --features winfsp @rest
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -eq 0 -and $command -eq 'build') {
+        $exe = Join-Path $projectRoot "target\$profileDir\RustWebDavClient.exe"
+        if (Test-Path $exe) {
+            $embedded = (Get-Item $exe).VersionInfo.FileVersion
+            Write-Host "Embedded version: $embedded"
+            if ($embedded -ne $resolved.Version) {
+                Write-Warning "Embedded version ($embedded) does not match requested version ($($resolved.Version))."
+            }
+        }
     }
 }
 finally {
+    if ($null -ne $manifestBackup) {
+        [System.IO.File]::WriteAllText($manifestPath, $manifestBackup)
+    }
+    if ($null -ne $lockBackup) {
+        [System.IO.File]::WriteAllText($lockPath, $lockBackup)
+    }
     Pop-Location
+}
+if ($exitCode -ne 0) {
+    exit $exitCode
 }
