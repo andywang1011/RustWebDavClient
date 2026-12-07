@@ -17,6 +17,22 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 
 默认构建不包含 WinFsp 网络磁盘功能，仅提供 GUI 与文件浏览能力；启用 `winfsp` feature 后才可挂载网络磁盘。
 
+## 界面预览
+
+服务列表，每张卡片是一个 WebDAV 服务，徽章与边框区分「已挂载 / 未挂载 / 失败」；菜单栏右端可切换浅色与深色。
+
+<p align="center">
+  <img src="assets/screenshots/services-light.png" alt="服务列表（浅色）" width="49%" />
+  <img src="assets/screenshots/services-dark.png" alt="服务列表（深色）" width="49%" />
+</p>
+
+文件浏览与服务配置。表格支持排序、筛选与列宽拖动；配置表单按「地址、认证、名称、盘符」成对排布。
+
+<p align="center">
+  <img src="assets/screenshots/browser-light.png" alt="文件浏览" width="49%" />
+  <img src="assets/screenshots/edit-light.png" alt="服务配置" width="49%" />
+</p>
+
 ## 项目优点
 
 以下数据来自实际构建产物与运行测量（2026-12-07，Windows x64，Release 构建；GUI 启动 4 秒后采样，挂载进程在盘符可用后采样）：

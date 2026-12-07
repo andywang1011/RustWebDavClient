@@ -7,19 +7,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, TableColumn, Tone, Ui, t,
+    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, Style, TableColumn, Ui, t,
 };
 use url::Url;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, ThemeChoice};
 use crate::mount::{
     self,
     status::{self as mount_status, MountState, MountStatus},
 };
 use crate::task;
+use crate::ui::theme::{BadgeTone, failed_border};
+use crate::ui::widgets::{badge, banner, kv};
 use crate::webdav::{
     AuthKind, ConnectionProfile, DavClient, DavItem, ErrorCategory, format_chinese_datetime, join,
     parent,
@@ -36,6 +38,23 @@ const SETTLE_REPAINT: Duration = Duration::from_secs(6);
 const SETTLE_SCAN_INTERVAL: Duration = Duration::from_millis(200);
 /// Normal idle scan interval.
 const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long the mount button keeps its spinner without a status file.
+///
+/// The child writes one within a second on a healthy machine, so this is only
+/// a backstop: a child that dies before writing anything must not leave an
+/// eternal spinner behind. It deliberately outlives `SETTLE_REPAINT`; the
+/// spinner requests its own repaints, so the button keeps animating and the
+/// poll keeps running until the result arrives.
+const MOUNT_PENDING: Duration = Duration::from_secs(15);
+
+/// How long the unmount button keeps its spinner.
+///
+/// There is nothing to observe here: terminating the child returns at once and
+/// deletes the status file, while the driver releases the drive letter a moment
+/// later. Holding the button for this window is what stops a second click from
+/// racing that release with a mount that would then fail on "letter in use".
+const UNMOUNT_PENDING: Duration = Duration::from_millis(1500);
 
 /// Project releases page, linked from the About dialog.
 const RELEASES_URL: &str = "https://github.com/andywang1011/RustWebDavClient/releases";
@@ -58,6 +77,18 @@ fn scan_interval(settling: bool) -> Duration {
     }
 }
 
+/// Resolve the local folder for a mounted service. The status file owns the
+/// live drive letter, so a profile edit that has not remounted yet cannot
+/// send the double-click to a stale path.
+fn mounted_drive_path(status: Option<&MountStatus>) -> Option<String> {
+    let status = status?;
+    if status.state != MountState::Mounted {
+        return None;
+    }
+    let letter = config::valid_letter(&status.drive)?;
+    Some(format!("{letter}:\\"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Services,
@@ -76,10 +107,31 @@ enum Dialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowAction {
     Browse,
+    OpenFolder,
     Edit,
     Mount,
     Unmount,
     Delete,
+}
+
+/// A mount or unmount this window asked for and has not finished yet.
+///
+/// The buttons of a card are driven by status files, which arrive a moment
+/// after the click. Without this record the old button stays live in between,
+/// so the operation looks ignored and a second click can queue it twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOp {
+    /// A mount child was spawned; no status file has appeared yet.
+    Mount,
+    /// The child was terminated; the driver may still hold the drive letter.
+    Unmount,
+}
+
+/// A pending operation and the deadline that ends it even without a result.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    op: PendingOp,
+    until: Instant,
 }
 
 /// Result of the non-persisted reachability probe for one service.
@@ -154,13 +206,17 @@ impl ServiceStatus {
         }
     }
 
-    fn tone(&self, probe: Option<&ProbeOutcome>) -> Tone {
+    /// Badge tone and icon for the state. Colour is never the only signal:
+    /// each state also carries a text label and its own icon.
+    fn badge(&self, probe: Option<&ProbeOutcome>) -> (BadgeTone, IconName) {
         match self {
-            Self::Mounted => Tone::Success,
-            Self::Starting => Tone::Accent,
-            Self::Failed(_) => Tone::Danger,
-            Self::Unmounted if probe.is_some_and(ProbeOutcome::is_failure) => Tone::Danger,
-            Self::Unmounted => Tone::Neutral,
+            Self::Mounted => (BadgeTone::Success, IconName::Check),
+            Self::Starting => (BadgeTone::Info, IconName::Loader),
+            Self::Failed(_) => (BadgeTone::Danger, IconName::Error),
+            Self::Unmounted if probe.is_some_and(ProbeOutcome::is_failure) => {
+                (BadgeTone::Danger, IconName::Error)
+            }
+            Self::Unmounted => (BadgeTone::Neutral, IconName::HardDrive),
         }
     }
 }
@@ -177,10 +233,18 @@ struct ServiceRow {
     auto_mount: bool,
     mount: ServiceStatus,
     probe: Option<ProbeOutcome>,
+    /// A mount/unmount this window is still waiting for, if any.
+    pending: Option<PendingOp>,
 }
 
 impl ServiceRow {
     fn label(&self) -> String {
+        // A mount is already starting on the click, not from the moment its
+        // status file appears. The button shows a spinner in that window, and
+        // the badge must not contradict it.
+        if self.mounting() {
+            return t!("badge-starting").to_string();
+        }
         match (&self.mount, &self.probe) {
             // Only opted-in services are probed. A service whose auto_mount
             // switch is off has no pending check, so "detecting" would be a
@@ -192,8 +256,40 @@ impl ServiceRow {
         }
     }
 
-    fn tone(&self) -> Tone {
-        self.mount.tone(self.probe.as_ref())
+    /// Short label for the badge. A mount error can be a paragraph long, so the
+    /// badge stays "failed" and the full message goes to its tooltip; otherwise
+    /// it would push the service name out of the card.
+    fn badge_label(&self) -> String {
+        match &self.mount {
+            ServiceStatus::Failed(_) => t!("badge-failed").to_string(),
+            _ => self.label(),
+        }
+    }
+
+    fn badge(&self) -> (BadgeTone, IconName) {
+        if self.mounting() {
+            return (BadgeTone::Info, IconName::Loader);
+        }
+        self.mount.badge(self.probe.as_ref())
+    }
+
+    /// True while a mount is still starting: the button shows a spinner
+    /// instead of its icon.
+    fn mounting(&self) -> bool {
+        self.pending == Some(PendingOp::Mount)
+    }
+
+    /// True while an unmount is still releasing its drive letter. The card
+    /// keeps the unmount button for this window even though the status file is
+    /// already gone, so a remount cannot be clicked into the release.
+    fn unmounting(&self) -> bool {
+        self.pending == Some(PendingOp::Unmount)
+    }
+
+    /// Whether the row should be framed as needing attention.
+    fn failed(&self) -> bool {
+        matches!(self.mount, ServiceStatus::Failed(_))
+            || self.probe.as_ref().is_some_and(ProbeOutcome::is_failure)
     }
 }
 
@@ -213,6 +309,8 @@ pub struct ClientApp {
     failures: HashMap<String, String>,
     reachability: HashMap<String, ProbeOutcome>,
     probing: HashSet<String>,
+    /// Mounts and unmounts this window started and has not seen finish yet.
+    pending_ops: HashMap<String, Pending>,
     last_scan: Option<Instant>,
     last_supervisor_check: Option<Instant>,
     refresh_requested: bool,
@@ -300,6 +398,7 @@ impl ClientApp {
             failures: HashMap::new(),
             reachability: HashMap::new(),
             probing: HashSet::new(),
+            pending_ops: HashMap::new(),
             last_scan: None,
             last_supervisor_check: None,
             refresh_requested: false,
@@ -409,6 +508,24 @@ impl ClientApp {
         self.start_connect();
     }
 
+    /// Open the mapped network drive in File Explorer. The live mount status,
+    /// rather than the badge text, decides whether the folder exists; a
+    /// double-click on an unmounted card only reports why it did nothing.
+    fn open_mounted_directory(&mut self, id: &str) {
+        let name = self
+            .config
+            .find_by_id(id)
+            .map(|profile| profile.display_name())
+            .unwrap_or_else(|| id.to_owned());
+        let Some(path) = mounted_drive_path(self.mount_states.get(id)) else {
+            self.status = t!("status-open-folder-not-mounted", name = &name).to_string();
+            return;
+        };
+        let drive = path.trim_end_matches('\\').to_owned();
+        explore_path(&path);
+        self.status = t!("status-open-folder", drive = &drive).to_string();
+    }
+
     fn remove_service(&mut self, id: &str) {
         if self.mount_states.contains_key(id)
             && let Err(error) = self.unmount_service(id)
@@ -428,6 +545,7 @@ impl ClientApp {
         }
         self.reachability.remove(id);
         self.probing.remove(id);
+        self.pending_ops.remove(id);
         self.mount_states.remove(id);
         self.failures.remove(id);
         self.status = t!("status-deleted", name = &removed.display_name()).to_string();
@@ -526,6 +644,13 @@ impl ClientApp {
         }
         match mount::spawn_mount(id, &profile.drive) {
             Ok(_) => {
+                self.pending_ops.insert(
+                    id.to_owned(),
+                    Pending {
+                        op: PendingOp::Mount,
+                        until: Instant::now() + MOUNT_PENDING,
+                    },
+                );
                 self.status = t!(
                     "status-mounting",
                     name = &profile.display_name(),
@@ -600,6 +725,13 @@ impl ClientApp {
 
         // The mount process is gone; do not let a stale status file reappear.
         self.poll_mounts();
+        self.pending_ops.insert(
+            id.to_owned(),
+            Pending {
+                op: PendingOp::Unmount,
+                until: Instant::now() + UNMOUNT_PENDING,
+            },
+        );
         self.settle_until = Some(Instant::now() + SETTLE_REPAINT);
         Ok(())
     }
@@ -729,6 +861,7 @@ impl ClientApp {
                         .unwrap_or(ServiceStatus::Unmounted),
                 },
                 probe: self.reachability.get(&profile.id).cloned(),
+                pending: self.pending_ops.get(&profile.id).map(|pending| pending.op),
             })
             .collect()
     }
@@ -770,6 +903,30 @@ impl ClientApp {
             }
         }
         self.last_scan = Some(Instant::now());
+    }
+
+    /// End pending operations whose result arrived, or whose deadline passed.
+    ///
+    /// A mount ends as soon as its status file shows up: that file is the only
+    /// proof the child is alive, and it carries Starting, Mounted or Failed
+    /// already. An unmount has nothing to observe — its status file is deleted
+    /// before the window looks — so it ends on the deadline alone.
+    fn expire_pending(&mut self, now: Instant) {
+        let pending = std::mem::take(&mut self.pending_ops);
+        self.pending_ops = pending
+            .into_iter()
+            .filter(|(id, pending)| {
+                if now >= pending.until {
+                    return false;
+                }
+                match pending.op {
+                    PendingOp::Mount => {
+                        !self.mount_states.contains_key(id) && !self.failures.contains_key(id)
+                    }
+                    PendingOp::Unmount => true,
+                }
+            })
+            .collect();
     }
 
     fn poll_mounts_if_due(&mut self) {
@@ -1265,7 +1422,46 @@ impl ClientApp {
                     ui.open_dialog("about");
                 }
             });
+            // Not a menu: the bar's own gap is 2 px, and a small button is
+            // `control_height_sm` (24 px) — the same height as a menu title, so
+            // it sits level with them at the far right.
+            ui.spacer();
+            let dark = ui.theme().is_dark();
+            let (icon, label) = if dark {
+                (IconName::Sun, t!("theme-switch-to-light").to_string())
+            } else {
+                (IconName::Moon, t!("theme-switch-to-dark").to_string())
+            };
+            // The icon names the side the click lands on; the text stays as
+            // the accessible name because `icon_only` hides it.
+            if ui
+                .button(&label)
+                .icon(icon)
+                .ghost()
+                .small()
+                .icon_only()
+                .tooltip(&label)
+                .clicked()
+            {
+                self.set_theme(ui, ThemeChoice::toggled_from(dark));
+            }
         });
+    }
+
+    /// Applies the colour scheme picked in the menu bar and remembers it.
+    ///
+    /// `set_appearance` only chooses between the two skins `main` registered,
+    /// so it does not overwrite them the way a `set_themes` call would.
+    fn set_theme(&mut self, ui: &mut Ui<'_>, choice: ThemeChoice) {
+        ui.set_appearance(choice.appearance());
+        if self.config.theme == choice {
+            return;
+        }
+        self.config.theme = choice;
+        if let Err(error) = config::save(&self.config) {
+            self.status =
+                t!("status-preferences-save-failed", error = &error.to_string()).to_string();
+        }
     }
 
     fn back_to_services(&mut self) {
@@ -1315,10 +1511,31 @@ impl ClientApp {
         // Persisted switch state: startup reads the config and never touches
         // the system. Only an explicit toggle registers or removes the task.
         let mut autostart_enabled = self.config.autostart_enabled;
-        ui.column().fill().p(16).gap(12).children(|ui| {
+        let theme = ui.theme();
+        ui.column().fill().p(24).gap(20).children(|ui| {
+            ui.text(t!("svc-title"))
+                .text_size(theme.font_size_title)
+                .font_semibold();
+
+            // The one condition that belongs to the window rather than to a
+            // service: without WinFsp every mount button is dead, and the
+            // disabled buttons do not say why. Per-service failures are not
+            // repeated up here — their cards already carry the badge.
+            if !winfsp_available
+                && banner(
+                    ui,
+                    IconName::Warning,
+                    t!("banner-winfsp-missing"),
+                    t!("svc-install-winfsp"),
+                )
+            {
+                self.winfsp_prompt = true;
+                self.winfsp_prompt_seen = false;
+            }
+
+            // Toolbar: the startup switch, an explicit status refresh, and the
+            // one primary action on the far right.
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.title(t!("svc-title"));
-                ui.spacer();
                 ui.switch(&mut autostart_enabled, t!("svc-boot-mount"))
                     .disabled(!winfsp_available)
                     .tooltip(if winfsp_available {
@@ -1330,41 +1547,30 @@ impl ClientApp {
                     .button(t!("menu-refresh-status"))
                     .icon(IconName::Refresh)
                     .outline()
-                    .small()
                     .tooltip(t!("svc-refresh-tooltip"))
                     .clicked()
                 {
                     self.refresh_requested = true;
                 }
+                ui.spacer();
                 if ui
                     .button(t!("svc-add"))
                     .icon(IconName::Plus)
                     .primary()
-                    .small()
                     .tooltip(t!("svc-add-tooltip"))
                     .clicked()
                 {
                     self.new_service();
                 }
-                if !winfsp_available
-                    && ui
-                        .button(t!("svc-install-winfsp"))
-                        .icon(IconName::Cloud)
-                        .outline()
-                        .small()
-                        .tooltip(t!("svc-install-winfsp-tooltip"))
-                        .clicked()
-                {
-                    self.winfsp_prompt = true;
-                    self.winfsp_prompt_seen = false;
-                }
             });
 
             if rows.is_empty() {
                 ui.column().fill().center().gap(12).children(|ui| {
-                    ui.icon(IconName::Cloud);
-                    ui.title(t!("svc-empty-title"));
-                    ui.text(t!("svc-empty-hint")).muted();
+                    ui.icon(IconName::Cloud)
+                        .size(40)
+                        .text_color(theme.muted_foreground);
+                    ui.heading(t!("svc-empty-title"));
+                    ui.text(t!("svc-empty-hint")).muted().text_sm();
                     if ui
                         .button(t!("svc-add-first"))
                         .primary()
@@ -1377,94 +1583,123 @@ impl ClientApp {
             } else {
                 // Card grid: every service gets one card. The closures borrow
                 // only locals (never `self`), like the previous table did.
-                let theme = ui.theme();
                 let selected = self.service_selected;
                 let mut toggles: Vec<bool> = rows.iter().map(|row| row.auto_mount).collect();
                 let mut action: Option<(usize, RowAction)> = None;
                 let mut card_clicked: Option<usize> = None;
+                let mut card_double_clicked: Option<usize> = None;
 
-                ui.scroll().w_fill().h_fill().gap(12).children(|ui| {
-                    ui.grid(260).w_fill().gap(12).children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.grid(320).w_fill().gap(16).children(|ui| {
                         for (i, service) in rows.iter().enumerate() {
-                            // Accent is reserved for pointer hover. Selection
-                            // keeps a neutral, slightly stronger outline so
-                            // the source service stays identifiable without
-                            // competing with the hover feedback.
-                            let border = if selected == Some(i) {
-                                theme.border_strong
+                            // Three card states stay distinguishable: a failed
+                            // service gets a tinted danger border, the selected
+                            // one an accent border plus an inset ring, and hover
+                            // only darkens the border and lifts the shadow.
+                            let selected_here = selected == Some(i);
+                            let border = if service.failed() {
+                                failed_border(&theme)
+                            } else if selected_here {
+                                theme.accent
                             } else {
                                 theme.border
                             };
-                            let ((), card) = ui
-                                .card()
-                                .rounded(12)
-                                .shadow(12, 4, theme.shadow)
+                            let style = Style::column()
+                                .w_fill()
+                                .p(20)
+                                .gap(12)
+                                .bg(theme.surface)
                                 .border(1, border)
+                                .rounded(theme.radius_lg)
+                                .shadow(6, 2, theme.shadow);
+                            let style = if selected_here {
+                                style.ring(1, theme.accent)
+                            } else {
+                                style
+                            };
+                            let ((), card) = ui
+                                .container(style)
                                 .hover(move |style| {
-                                    style
-                                        .border(1, theme.accent)
-                                        .shadow(20, 8, theme.shadow)
-                                        .bg(theme.surface.mix(theme.muted, 0.25))
+                                    let border = if selected_here {
+                                        theme.accent
+                                    } else {
+                                        theme.border_strong
+                                    };
+                                    style.border(1, border).shadow(12, 4, theme.shadow)
                                 })
-                                .active(move |style| style.shadow(6, 2, theme.shadow))
+                                .active(move |style| style.shadow(3, 1, theme.shadow))
                                 .children_with_response(|ui| {
+                                    // Head: brand icon, service name, state.
                                     ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                        ui.icon(IconName::Cloud).size(20).text_color(theme.accent);
-                                        ui.heading(&service.name).truncate();
-                                        ui.spacer();
-                                        ui.badge(service.label()).tone(service.tone());
-                                        ui.text(&service.drive).mono().text_sm();
+                                        ui.icon(IconName::Cloud).size(24).text_color(theme.accent);
+                                        ui.text(&service.name)
+                                            .text_size(theme.font_size_heading)
+                                            .font_semibold()
+                                            .truncate()
+                                            .w_fill();
+                                        let (tone, icon) = service.badge();
+                                        badge(
+                                            ui,
+                                            tone,
+                                            icon,
+                                            &service.badge_label(),
+                                            Some(&service.label()),
+                                        );
                                     });
-                                    // Wrap the address over two lines and keep
-                                    // the full text available on hover.
-                                    ui.scroll().w_fill().h(34).children(|ui| {
-                                        ui.text(&service.url)
-                                            .muted()
-                                            .text_sm()
-                                            .w_fill()
-                                            .tooltip(&service.url);
+                                    // Body: two key/value lines instead of a
+                                    // fixed-height scroll box, so the card keeps
+                                    // one shape whatever the address length.
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        kv(ui, t!("svc-card-drive"), &service.drive, true);
+                                        kv(ui, t!("svc-card-url"), &service.url, true);
                                     });
-                                    ui.separator();
-                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                                        ui.switch(&mut toggles[i], t!("svc-auto-mount"))
-                                            .disabled(!winfsp_available)
-                                            .tooltip(if winfsp_available {
-                                                t!("svc-auto-mount-tooltip")
-                                            } else {
-                                                t!("svc-winfsp-unavailable-tooltip")
-                                            });
-                                        ui.spacer();
+                                    // Foot: the automatic-mount switch on its own
+                                    // line, then the actions, which wrap instead
+                                    // of clipping at the card edge.
+                                    ui.switch(&mut toggles[i], t!("svc-auto-mount"))
+                                        .disabled(!winfsp_available)
+                                        .tooltip(if winfsp_available {
+                                            t!("svc-auto-mount-tooltip")
+                                        } else {
+                                            t!("svc-winfsp-unavailable-tooltip")
+                                        });
+                                    ui.flow().w_fill().gap(6).children(|ui| {
                                         if ui
                                             .button(t!("svc-configure"))
-                                            .small()
                                             .outline()
+                                            .small()
                                             .icon(IconName::Gear)
                                             .tooltip(t!("svc-configure-tooltip"))
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Edit));
                                         }
-                                    });
-                                    ui.flow().w_fill().gap(4).children(|ui| {
                                         if ui
                                             .button(t!("svc-browse"))
-                                            .small()
                                             .outline()
+                                            .small()
                                             .icon(IconName::Folder)
                                             .tooltip(t!("svc-browse-tooltip"))
                                             .clicked()
                                         {
                                             action = Some((i, RowAction::Browse));
                                         }
+                                        // While a mount or unmount is in flight the
+                                        // same button keeps the job and shows a
+                                        // spinner: `.loading(true)` swaps the icon
+                                        // for it and ignores clicks, so the same
+                                        // operation cannot be queued twice.
                                         if matches!(
                                             service.mount,
                                             ServiceStatus::Mounted | ServiceStatus::Starting
-                                        ) {
+                                        ) || service.unmounting()
+                                        {
                                             if ui
                                                 .button(t!("svc-unmount"))
-                                                .small()
                                                 .outline()
+                                                .small()
                                                 .icon(IconName::Unlink)
+                                                .loading(service.unmounting())
                                                 .tooltip(t!("svc-unmount-tooltip"))
                                                 .clicked()
                                             {
@@ -1472,10 +1707,11 @@ impl ClientApp {
                                             }
                                         } else if ui
                                             .button(t!("svc-mount"))
-                                            .small()
                                             .outline()
+                                            .small()
                                             .icon(IconName::Link)
                                             .disabled(!winfsp_available)
+                                            .loading(service.mounting())
                                             .tooltip(if winfsp_available {
                                                 t!("svc-mount-tooltip")
                                             } else {
@@ -1487,9 +1723,8 @@ impl ClientApp {
                                         }
                                         if ui
                                             .button(t!("svc-delete"))
-                                            .small()
                                             .ghost()
-                                            .danger()
+                                            .small()
                                             .icon(IconName::Trash)
                                             .tooltip(t!("svc-delete-tooltip"))
                                             .clicked()
@@ -1498,16 +1733,21 @@ impl ClientApp {
                                         }
                                     });
                                 });
-                            // A click on an inner button belongs to that button;
-                            // only a click on the card itself opens the browser.
-                            if card.clicked() && action.is_none() {
+                            // A click on an inner button belongs to that button.
+                            // A double click asks for the mounted folder, while
+                            // a single click only selects the card.
+                            if card.double_clicked() && action.is_none() {
+                                card_double_clicked = Some(i);
+                            } else if card.clicked() && action.is_none() {
                                 card_clicked = Some(i);
                             }
                         }
                     });
                 });
-                if let Some(index) = card_clicked {
-                    action = Some((index, RowAction::Browse));
+                if let Some(index) = card_double_clicked {
+                    action = Some((index, RowAction::OpenFolder));
+                } else if let Some(index) = card_clicked {
+                    self.service_selected = Some(index);
                 }
 
                 let mut any_toggle_changed = false;
@@ -1561,6 +1801,7 @@ impl ClientApp {
                     let id = service.id.clone();
                     match action {
                         RowAction::Browse => self.browse_service(&id),
+                        RowAction::OpenFolder => self.open_mounted_directory(&id),
                         RowAction::Edit => self.edit_service(&id),
                         RowAction::Mount => self.mount_service(&id),
                         RowAction::Unmount => {
@@ -1574,7 +1815,11 @@ impl ClientApp {
                 }
             }
 
-            ui.card().gap(8).children(|ui| {
+            // Status bar: counts and scan time on the left, the latest message
+            // on the right. The message wraps instead of being clipped, so a
+            // long mount error stays readable and the bar grows to fit it.
+            ui.separator();
+            ui.row().w_fill().items_center().gap(12).children(|ui| {
                 ui.text(t!(
                     "status-footer",
                     count = rows.len(),
@@ -1583,15 +1828,12 @@ impl ClientApp {
                 ))
                 .muted()
                 .text_sm();
-                // A single-line row clips long messages (e.g. mount errors).
-                // Keep the status in a scroll area that grows up to four lines.
-                let status_lines = (self.status.chars().count() / 64 + 1).clamp(1, 4);
-                ui.scroll()
+                ui.text(&self.status)
+                    .muted()
+                    .text_sm()
                     .w_fill()
-                    .h((status_lines * 18) as f32)
-                    .children(|ui| {
-                        ui.text(&self.status).muted().text_sm().w_fill();
-                    });
+                    .text_align(Align::End)
+                    .tooltip(&self.status);
             });
         });
 
@@ -1638,18 +1880,36 @@ impl ClientApp {
         }
     }
 
+    /// Configuration form: title, one card with two columns of fields, and the
+    /// actions last.
     fn edit_view(&mut self, ui: &mut Ui<'_>) {
-        ui.column().fill().center().p(32).gap(16).children(|ui| {
-            ui.card().w(480).p(28).children(|ui| {
-                ui.title(if self.profile_index == usize::MAX {
-                    t!("form-title-add")
-                } else {
-                    t!("form-title-edit")
-                });
-                ui.text(t!("form-hint")).muted();
-                ui.separator();
+        let theme = ui.theme();
+        ui.column().fill().p(24).gap(20).children(|ui| {
+            ui.text(if self.profile_index == usize::MAX {
+                t!("form-title-add")
+            } else {
+                t!("form-title-edit")
+            })
+            .text_size(theme.font_size_title)
+            .font_semibold();
 
-                ui.form().children(|ui| {
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .max_w(720)
+                    .p(24)
+                    .gap(16)
+                    .bg(theme.surface)
+                    .border(1, theme.border)
+                    .rounded(theme.radius_lg)
+                    .shadow(6, 2, theme.shadow),
+            )
+            .children(|ui| {
+                ui.text(t!("form-hint")).muted().text_sm();
+
+                // A fixed two-column grid keeps the pairs stable as optional
+                // credential fields appear and disappear with the auth kind.
+                ui.grid_cols(2).w_fill().gap(16).children(|ui| {
                     ui.field(t!("form-field-url")).children(|ui| {
                         let submitted = ui
                             .text_input(&mut self.form.url)
@@ -1693,15 +1953,23 @@ impl ClientApp {
                             ui.select(&mut self.drive_choice_index, &choices).w_fill();
                         }
                     });
+
+                    // The switch and the checkbox carry their own labels, so the
+                    // field labels above them only name the row.
+                    ui.field(t!("form-field-auto-mount")).children(|ui| {
+                        ui.switch(&mut self.form.auto_mount, "")
+                            .tooltip(t!("form-switch-auto-mount-tooltip"));
+                    });
+
+                    ui.field(t!("form-field-security")).children(|ui| {
+                        ui.checkbox(
+                            &mut self.form.accept_invalid_certs,
+                            t!("form-checkbox-invalid-certs"),
+                        );
+                    });
                 });
 
-                ui.switch(&mut self.form.auto_mount, t!("form-switch-auto-mount"))
-                    .tooltip(t!("form-switch-auto-mount-tooltip"));
                 ui.text(t!("form-hint-auto-mount")).muted().text_sm();
-                ui.checkbox(
-                    &mut self.form.accept_invalid_certs,
-                    t!("form-checkbox-invalid-certs"),
-                );
 
                 ui.separator();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -1738,6 +2006,7 @@ impl ClientApp {
                     ui.text(&self.status).muted().text_sm();
                 }
             });
+
             ui.text(t!("form-url-hint")).muted().text_sm();
         });
     }
@@ -1749,23 +2018,24 @@ impl ClientApp {
             .and_then(|id| self.config.find_by_id(id))
             .map(|profile| profile.display_name().to_owned())
             .unwrap_or_else(|| t!("browse-title-fallback").to_string());
-        ui.column().fill().p(16).gap(12).children(|ui| {
-            // Toolbar
+        let theme = ui.theme();
+        ui.column().fill().p(24).gap(16).children(|ui| {
+            // Toolbar: navigation on the left, the filter and the actions that
+            // change the folder on the right.
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 if ui
                     .button(t!("browse-services"))
                     .outline()
-                    .small()
                     .tooltip(t!("browse-services-tooltip"))
                     .clicked()
                 {
                     self.back_to_services();
                 }
-                ui.text(&browser_title).truncate();
                 if ui
                     .button(t!("browse-back"))
                     .outline()
-                    .small()
+                    .icon_only()
+                    .icon(IconName::ChevronLeft)
                     .disabled(self.history.is_empty())
                     .tooltip(t!("browse-back-tooltip"))
                     .clicked()
@@ -1775,7 +2045,8 @@ impl ClientApp {
                 if ui
                     .button(t!("browse-up"))
                     .outline()
-                    .small()
+                    .icon_only()
+                    .icon(IconName::ArrowUp)
                     .disabled(self.path == "/")
                     .tooltip(t!("browse-up-tooltip"))
                     .clicked()
@@ -1785,20 +2056,22 @@ impl ClientApp {
                 if ui
                     .button(t!("menu-refresh"))
                     .icon(IconName::Refresh)
+                    .icon_only()
                     .outline()
-                    .small()
                     .tooltip(t!("browse-refresh-tooltip"))
                     .clicked()
                 {
                     self.refresh();
                 }
-                ui.text(&self.path).mono().truncate();
                 ui.spacer();
+                ui.text_input(&mut self.filter)
+                    .icon(IconName::Search)
+                    .placeholder(t!("browse-filter-placeholder"))
+                    .w(220);
                 if ui
                     .button(t!("browse-upload"))
-                    .icon(IconName::File)
+                    .icon(IconName::Upload)
                     .outline()
-                    .small()
                     .tooltip(t!("browse-upload-tooltip"))
                     .clicked()
                 {
@@ -1806,9 +2079,8 @@ impl ClientApp {
                 }
                 if ui
                     .button(t!("browse-new-folder"))
-                    .icon(IconName::Plus)
+                    .icon(IconName::FolderPlus)
                     .primary()
-                    .small()
                     .tooltip(t!("browse-new-folder-tooltip"))
                     .clicked()
                 {
@@ -1816,12 +2088,11 @@ impl ClientApp {
                 }
             });
 
-            // Filter row
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text_input(&mut self.filter)
-                    .icon(IconName::Search)
-                    .placeholder(t!("browse-filter-placeholder"))
-                    .w(240);
+            // Where we are: the service name, then the path in a mono face so
+            // segments line up with the names in the table below.
+            ui.row().w_fill().gap(12).items_center().children(|ui| {
+                ui.text(&browser_title).text_sm().muted().truncate();
+                ui.text(&self.path).mono().text_sm().truncate();
                 ui.spacer();
                 let count = self.items.len();
                 ui.text(t!("status-items-count", count = count))
@@ -1867,13 +2138,18 @@ impl ClientApp {
                 .show(|row, i| {
                     let item = &items[visible[i]];
                     row.cell(|ui| {
-                        ui.row().gap(8).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.icon(if item.is_dir {
                                 IconName::Folder
                             } else {
                                 IconName::File
+                            })
+                            .text_color(if item.is_dir {
+                                theme.accent
+                            } else {
+                                theme.muted_foreground
                             });
-                            ui.text(&item.name).truncate();
+                            ui.text(&item.name).truncate().w_fill();
                         });
                     });
                     row.text(if item.is_dir {
@@ -1948,7 +2224,9 @@ impl ClientApp {
                 }
             });
 
-            // Status bar
+            // Status bar: the current message on the left, progress beside it,
+            // and what is selected on the right.
+            ui.separator();
             ui.row().w_fill().gap(12).items_center().children(|ui| {
                 match &self.busy {
                     Some(busy) => ui.text(busy).text_sm(),
@@ -1973,7 +2251,8 @@ impl ClientApp {
                     let kind = item.content_type.as_deref().unwrap_or(&fallback);
                     ui.text(t!("browse-selected", name = &item.name, kind = kind))
                         .muted()
-                        .text_sm();
+                        .text_sm()
+                        .truncate();
                 }
             });
         });
@@ -2225,12 +2504,8 @@ impl App for ClientApp {
         // frame with the event-loop waker, then drain completed jobs here.
         let first_frame = self.worker.is_none();
         if first_frame {
-            // cpui draws buttons with Theme::radius (no per-button override):
-            // 4px keeps their corners small while leaving light/dark intact.
-            ui.set_themes(
-                cpui::Theme::light().with_radius(4.0),
-                cpui::Theme::dark().with_radius(4.0),
-            );
+            // The skin comes from `ui::theme` through `Options::themes`; it is
+            // not overridden here, so light and dark stay one definition.
             self.worker = Some(Worker::new(ui.waker()));
             self.poll_mounts();
             self.ensure_supervisor();
@@ -2247,6 +2522,11 @@ impl App for ClientApp {
             self.refresh_probes();
         }
         self.handle_events();
+
+        // Buttons read the pending record, and poll_mounts() has just refreshed
+        // the states it is checked against, so this is the one place it can be
+        // settled without lagging a frame.
+        self.expire_pending(Instant::now());
 
         self.menu(ui);
         match self.view {
@@ -2292,6 +2572,24 @@ fn open_releases_page() {
     }
 }
 
+/// Ask Explorer to show a folder. The caller only needs a best-effort open,
+/// so a failure here is cosmetic and ignored.
+fn explore_path(path: &str) {
+    let operation: Vec<u16> = "explore\0".encode_utf16().collect();
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 /// Open the log folder in Explorer. The directory may not exist yet on a
 /// fresh install, so create it first; a failure is cosmetic and ignored.
 fn open_logs_folder() {
@@ -2299,19 +2597,7 @@ fn open_logs_folder() {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let operation: Vec<u16> = "explore\0".encode_utf16().collect();
-    let mut path: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
-    path.push(0);
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            PCWSTR(operation.as_ptr()),
-            PCWSTR(path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    explore_path(&dir.to_string_lossy());
 }
 
 fn format_size(size: Option<u64>) -> String {
@@ -2343,8 +2629,9 @@ mod tests {
     use cpui::t;
 
     use super::{
-        ClientApp, ProbeOutcome, SETTLE_REPAINT, ServiceRow, ServiceStatus, View, is_settling,
-        probe_targets, scan_interval,
+        ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, ServiceRow,
+        ServiceStatus, UNMOUNT_PENDING, View, is_settling, mounted_drive_path, probe_targets,
+        scan_interval,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
@@ -2368,6 +2655,95 @@ mod tests {
         assert!(scan_interval(true) < scan_interval(false));
         assert_eq!(scan_interval(true), Duration::from_millis(200));
         assert_eq!(scan_interval(false), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn pending_mount_ends_on_the_first_status_file() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = "svc_0".to_string();
+        let now = Instant::now();
+        app.pending_ops.insert(
+            id.clone(),
+            Pending {
+                op: PendingOp::Mount,
+                until: now + MOUNT_PENDING,
+            },
+        );
+        // Nothing on disk yet: the spinner has to keep going.
+        app.expire_pending(now + Duration::from_millis(200));
+        assert_eq!(app.pending_ops.len(), 1);
+
+        // The child wrote its file, whatever state it reports: the button can
+        // hand over to the badge now.
+        app.mount_states
+            .insert(id.clone(), mount(MountState::Starting));
+        app.expire_pending(now + Duration::from_millis(400));
+        assert!(app.pending_ops.is_empty());
+    }
+
+    #[test]
+    fn pending_mount_gives_up_when_no_file_ever_arrives() {
+        let mut app = app_with_drives(&["X:"]);
+        let now = Instant::now();
+        app.pending_ops.insert(
+            "svc_0".to_string(),
+            Pending {
+                op: PendingOp::Mount,
+                until: now + MOUNT_PENDING,
+            },
+        );
+        app.expire_pending(now + MOUNT_PENDING);
+        assert!(
+            app.pending_ops.is_empty(),
+            "a child that died before writing must not spin forever"
+        );
+    }
+
+    #[test]
+    fn pending_unmount_outlives_its_own_status_file() {
+        let mut app = app_with_drives(&["X:"]);
+        let now = Instant::now();
+        app.pending_ops.insert(
+            "svc_0".to_string(),
+            Pending {
+                op: PendingOp::Unmount,
+                until: now + UNMOUNT_PENDING,
+            },
+        );
+        // unmount_service_impl() deletes the file before returning, so there is
+        // no state to observe; only the release window keeps the button.
+        app.expire_pending(now + Duration::from_millis(500));
+        assert_eq!(app.pending_ops.len(), 1);
+        app.expire_pending(now + UNMOUNT_PENDING);
+        assert!(app.pending_ops.is_empty());
+    }
+
+    #[test]
+    fn a_starting_mount_reports_itself_as_starting() {
+        crate::i18n::install();
+        let row = ServiceRow {
+            id: "svc_b".into(),
+            name: "B".into(),
+            url: String::new(),
+            drive: "X:".into(),
+            auto_mount: true,
+            mount: ServiceStatus::Unmounted,
+            probe: None,
+            pending: Some(PendingOp::Mount),
+        };
+        // The badge agrees with the spinner instead of still saying "not
+        // mounted" while the button claims to be working.
+        assert_eq!(row.label(), t!("badge-starting").to_string());
+        assert!(row.mounting() && !row.unmounting());
+
+        let unmounting = ServiceRow {
+            pending: Some(PendingOp::Unmount),
+            // Not opted in, so no probe is expected and the plain label wins.
+            auto_mount: false,
+            ..row
+        };
+        assert!(unmounting.unmounting() && !unmounting.mounting());
+        assert_eq!(unmounting.label(), t!("badge-unmounted").to_string());
     }
 
     fn mount(status: MountState) -> MountStatus {
@@ -2428,6 +2804,7 @@ mod tests {
             auto_mount: false,
             mount: ServiceStatus::Unmounted,
             probe: None,
+            pending: None,
         };
         assert_eq!(row.label(), t!("badge-unmounted").to_string());
 
@@ -2465,6 +2842,20 @@ mod tests {
     }
 
     #[test]
+    fn mounted_drive_path_requires_a_live_mount() {
+        assert_eq!(mounted_drive_path(None), None);
+        assert_eq!(mounted_drive_path(Some(&mount(MountState::Starting))), None);
+        assert_eq!(mounted_drive_path(Some(&mount(MountState::Failed))), None);
+
+        let mut live = mount(MountState::Mounted);
+        live.drive = "z:".into();
+        assert_eq!(mounted_drive_path(Some(&live)).as_deref(), Some("Z:\\"));
+
+        live.drive = "not-a-drive".into();
+        assert_eq!(mounted_drive_path(Some(&live)), None);
+    }
+
+    #[test]
     fn probe_badge_distinguishes_auth_from_network_failure() {
         crate::i18n::install();
         let status = ServiceStatus::from_mount(None);
@@ -2494,6 +2885,40 @@ mod tests {
         assert!(app.build_rows().is_empty());
     }
 
+    fn frame_pixels(app: &mut ClientApp) -> Vec<u32> {
+        let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).expect("offscreen target");
+        let mut ctx = cpui::Context::new(crate::ui::theme::light());
+        ctx.frame(&mut target, app);
+        target.invalidate();
+        ctx.frame(&mut target, app);
+        target.snapshot().pixels.clone()
+    }
+
+    /// Pixels come back as `0xAARRGGBB`; the banner is opaque, so only the
+    /// colour channels matter.
+    fn paints(app: &mut ClientApp, rgb: u32) -> bool {
+        frame_pixels(app)
+            .iter()
+            .any(|pixel| pixel & 0x00FF_FFFF == rgb)
+    }
+
+    #[test]
+    fn winfsp_banner_is_painted_only_while_the_driver_is_missing() {
+        const WARNING_TINT: u32 = 0x00FF_FBEB;
+        let mut app = app_with_drives(&["Z:"]);
+        app.winfsp_prompt = false;
+        app.winfsp_available = false;
+        assert!(
+            paints(&mut app, WARNING_TINT),
+            "the banner should be painted"
+        );
+        app.winfsp_available = true;
+        assert!(
+            !paints(&mut app, WARNING_TINT),
+            "the banner should disappear once the driver is installed"
+        );
+    }
+
     /// Render a real frame into memory: this exercises the cards, switch,
     /// badges and row buttons without a visible window.
     fn render_frame(app: &mut ClientApp) {
@@ -2502,7 +2927,9 @@ mod tests {
         app.winfsp_available = true;
         app.winfsp_prompt = false;
         let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).expect("offscreen target");
-        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        // The same skin `main` hands to `Options::themes`, so a test frame is
+        // laid out with the tokens the app ships with.
+        let mut ctx = cpui::Context::new(crate::ui::theme::light());
         ctx.frame(&mut target, app);
     }
 
@@ -2644,6 +3071,18 @@ mod tests {
         app.status.clear();
         app.ensure_supervisor();
         assert!(app.status.is_empty(), "supervisor must not be started");
+    }
+
+    #[test]
+    fn opening_folder_without_mount_reports_why() {
+        crate::i18n::install();
+        let mut app = app_with_drives(&["Z:"]);
+        let name = app.config.profiles[0].display_name();
+        app.open_mounted_directory("svc_0");
+        assert_eq!(
+            app.status,
+            t!("status-open-folder-not-mounted", name = &name).to_string()
+        );
     }
 
     #[test]

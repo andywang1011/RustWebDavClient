@@ -16,6 +16,44 @@ use crate::webdav::ConnectionProfile;
 const FILE_NAME: &str = "connections.json";
 const CREDENTIAL_FIELDS: [&str; 2] = ["password", "token"];
 
+/// Colour scheme chosen from the menu bar.
+///
+/// `System` is the first-run state: the window follows Windows. Once the user
+/// picks a side from the toggle, that side is fixed and restored on the next
+/// launch, so the window no longer changes under them at dusk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    /// The appearance setting this choice asks cpui for.
+    pub fn appearance(self) -> cpui::Appearance {
+        match self {
+            ThemeChoice::System => cpui::Appearance::System,
+            ThemeChoice::Light => cpui::Appearance::Light,
+            ThemeChoice::Dark => cpui::Appearance::Dark,
+        }
+    }
+
+    /// What clicking the toggle should select, given what is on screen.
+    ///
+    /// Deriving it from the painted theme rather than from the stored choice
+    /// means the first click on a dark Windows desktop goes to light: the
+    /// button always changes what the user sees, never only the setting.
+    pub fn toggled_from(is_dark: bool) -> Self {
+        if is_dark {
+            ThemeChoice::Light
+        } else {
+            ThemeChoice::Dark
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
     pub profiles: Vec<ConnectionProfile>,
@@ -33,6 +71,10 @@ pub struct Config {
     /// the system preference at install time.
     #[serde(default)]
     pub language: String,
+    /// Light/dark choice made from the menu bar. Absent means "follow the
+    /// system", which is what older config files get.
+    #[serde(default)]
+    pub theme: ThemeChoice,
 }
 
 impl Config {
@@ -310,7 +352,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        Config, FILE_NAME, assign_drive, config_path, decode_config, encode_config, valid_letter,
+        Config, FILE_NAME, ThemeChoice, assign_drive, config_path, decode_config, encode_config,
+        valid_letter,
     };
     use crate::webdav::{AuthKind, ConnectionProfile};
 
@@ -620,6 +663,40 @@ mod tests {
         let text = serde_json::to_string(&config).expect("serialize");
         let restored: Config = serde_json::from_str(&text).expect("deserialize");
         assert!(restored.autostart_enabled);
+    }
+
+    #[test]
+    fn theme_defaults_to_following_the_system() {
+        assert_eq!(Config::default().theme, ThemeChoice::System);
+        // A config written before the menu-bar toggle existed must keep
+        // following Windows rather than freezing the machine's current side.
+        let legacy = r#"{"profiles":[],"last_profile":0}"#;
+        let config: Config = serde_json::from_str(legacy).expect("legacy config");
+        assert_eq!(config.theme, ThemeChoice::System);
+    }
+
+    #[test]
+    fn theme_choice_round_trips_as_a_readable_word() {
+        for (choice, stored) in [
+            (ThemeChoice::System, "\"system\""),
+            (ThemeChoice::Light, "\"light\""),
+            (ThemeChoice::Dark, "\"dark\""),
+        ] {
+            assert_eq!(serde_json::to_string(&choice).expect("serialize"), stored);
+            assert_eq!(
+                serde_json::from_str::<ThemeChoice>(stored).expect("deserialize"),
+                choice
+            );
+        }
+    }
+
+    #[test]
+    fn toggle_always_lands_on_the_other_side_of_the_painted_theme() {
+        // Following a dark system: the first click must visibly lighten the
+        // window, not choose "dark" again because the stored choice said so.
+        assert_eq!(ThemeChoice::toggled_from(true), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::toggled_from(false), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::System.appearance(), cpui::Appearance::System);
     }
 
     #[test]

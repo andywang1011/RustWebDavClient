@@ -22,7 +22,7 @@ mod ui;
 mod webdav;
 mod worker;
 
-use cpui::{Appearance, Bitmap, Options, t};
+use cpui::{Bitmap, Options, t};
 
 use crate::app::ClientApp;
 use crate::webdav::ErrorCategory;
@@ -187,11 +187,14 @@ fn mount_args(args: &[String]) -> Option<MountArgs> {
 fn run_gui() -> Result<(), cpui::Error> {
     let config = config::load();
     let (light, dark) = ui::theme::themes();
+    // A side picked from the menu bar wins over the system setting; without
+    // one the window keeps following Windows.
+    let appearance = config.theme.appearance();
 
     let mut options = Options::new("RustWebDavClient")
         .size(1040, 680)
         .min_size(760, 480)
-        .appearance(Appearance::System)
+        .appearance(appearance)
         .themes(light, dark);
     // The PNG is the 48x48 layer of assets/app.ico; a bad asset must not
     // prevent the GUI from starting.
