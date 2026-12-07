@@ -92,41 +92,41 @@ if ($libclangDll) {
 # This script lives at the project root, so $PSScriptRoot is the root.
 $projectRoot = $PSScriptRoot
 
-# Resolve the version from the exact tag on HEAD, falling back to the
-# manifest. The result is injected into Cargo.toml for the duration of the
-# build so Cargo's own output, CARGO_PKG_VERSION, VERSIONINFO and the About
-# dialog all report the same value. The manifest and lock file are restored
-# afterwards, so the working tree is never left dirty.
+# Resolve the version from git: the tag on HEAD when there is one, otherwise
+# the nearest release tag behind it. `describe` walks history, so commits made
+# after a release inherit that release's version instead of dropping back to
+# whatever Cargo.toml happens to say. Returns $null when the repository has no
+# version tag at all, which the caller treats as a fatal error.
 function Get-ResolvedVersion {
     param([string]$Root)
 
-    # Exact version-shaped tag on HEAD. An untagged commit keeps the version
-    # declared in Cargo.toml.
+    $tag = $null
     try {
-        $tags = & git -C $Root tag --points-at HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and $tags) {
-            foreach ($t in $tags) {
-                $core = $t -replace '^v', ''
-                $numeric = ($core -split '[-+]')[0]
-                if ($numeric -match '^\d+\.\d+\.\d+$') {
-                    return @{ Version = $core; Source = "tag $t" }
-                }
-            }
-        }
+        $tag = & git -C $Root describe --tags --abbrev=0 --match 'v[0-9]*' 2>$null
+        if ($LASTEXITCODE -ne 0) { $tag = $null }
     } catch {
-        # git unavailable or not a repository — fall through to Cargo.toml.
+        # git unavailable or not a repository — no version can be resolved.
+        $tag = $null
+    }
+    if (-not $tag) { return $null }
+
+    $tag = "$tag".Trim()
+    if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+        return $null
+    }
+    $version = $Matches[1]
+
+    # How far HEAD has moved past the tag, so the caller can say out loud that
+    # the build is inheriting an older release number.
+    $ahead = 0
+    try {
+        $count = & git -C $Root rev-list --count "$tag..HEAD" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $count) { $ahead = [int]$count }
+    } catch {
+        $ahead = 0
     }
 
-    # Fallback to the manifest version.
-    $manifest = Join-Path $Root 'Cargo.toml'
-    if (Test-Path $manifest) {
-        foreach ($line in (Get-Content $manifest)) {
-            if ($line -match '^version\s*=\s*"([^"]+)"') {
-                return @{ Version = $Matches[1]; Source = 'Cargo.toml' }
-            }
-        }
-    }
-    return @{ Version = 'unknown'; Source = 'fallback' }
+    return @{ Version = $version; Tag = $tag; Ahead = $ahead }
 }
 
 # Accept `build` (default), `test` or `clippy` as the first argument so the
@@ -174,28 +174,54 @@ $manifestPath = Join-Path $projectRoot 'Cargo.toml'
 $lockPath = Join-Path $projectRoot 'Cargo.lock'
 $manifestBackup = $null
 $lockBackup = $null
+$keepInjection = $false
 $exitCode = 0
+
+# Resolve before touching any file: a repository without a version tag must
+# stop here rather than produce a binary carrying a stale manifest version.
+# Kept ASCII-only on purpose: Windows PowerShell 5.1 reads this file in the
+# OEM code page, so a non-ASCII dash would print as mojibake.
+$resolved = Get-ResolvedVersion -Root $projectRoot
+if ($null -eq $resolved) {
+    Write-Host ''
+    Write-Host '  ================================================================' -ForegroundColor Red
+    Write-Host '   BUILD ABORTED: no version tag found' -ForegroundColor Red
+    Write-Host '  ================================================================' -ForegroundColor Red
+    Write-Host '   The version comes from git, not from Cargo.toml, so the exe'
+    Write-Host '   cannot be labelled without a tag.'
+    Write-Host ''
+    Write-Host '   Create a tag in this repository and try again:'
+    Write-Host "     git tag -a v0.1.8 -m `"Release v0.1.8`"" -ForegroundColor Yellow
+    Write-Host '   A fresh clone may simply be missing the tags:'
+    Write-Host '     git fetch --tags' -ForegroundColor Yellow
+    Write-Host ''
+    exit 1
+}
 
 Push-Location $projectRoot
 try {
-    $resolved = Get-ResolvedVersion -Root $projectRoot
-
     # Inject the tag version into the manifest before building. Cargo then
     # derives everything from CARGO_PKG_VERSION: its own `Compiling ... vX`
     # line, build.rs's VERSIONINFO and the generated APP_VERSION constant.
-    # Back up both files because cargo also rewrites the lock file's package
-    # version; they are restored in `finally` so git never sees a change.
+    # The lock file is backed up too because cargo rewrites its package entry.
     $manifestBackup = Get-Content $manifestPath -Raw
     if (Test-Path $lockPath) { $lockBackup = Get-Content $lockPath -Raw }
     $patched = $manifestBackup -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$($resolved.Version)`""
     [System.IO.File]::WriteAllText($manifestPath, $patched)
 
-    Write-Host "Building version: $($resolved.Version) (from $($resolved.Source))"
+    Write-Host "Building version: $($resolved.Version) (from tag $($resolved.Tag))"
+    if ($resolved.Ahead -gt 0) {
+        Write-Warning "HEAD is $($resolved.Ahead) commit(s) past $($resolved.Tag); the build inherits that version until the next tag."
+    }
     $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
     $ErrorActionPreference = 'Continue'
     & $cargoExe $command --features winfsp @rest
     $exitCode = $LASTEXITCODE
+    # A successful build keeps the resolved version in the manifest, so the
+    # tree records exactly what the exe reports instead of snapping back to an
+    # older number. Only a failed run rolls the edits back.
     if ($exitCode -eq 0 -and $command -eq 'build') {
+        $keepInjection = $true
         $exe = Join-Path $projectRoot "target\$profileDir\RustWebDavClient.exe"
         if (Test-Path $exe) {
             $embedded = (Get-Item $exe).VersionInfo.FileVersion
@@ -207,13 +233,18 @@ try {
     }
 }
 finally {
-    if ($null -ne $manifestBackup) {
-        [System.IO.File]::WriteAllText($manifestPath, $manifestBackup)
-    }
-    if ($null -ne $lockBackup) {
-        [System.IO.File]::WriteAllText($lockPath, $lockBackup)
+    if (-not $keepInjection) {
+        if ($null -ne $manifestBackup) {
+            [System.IO.File]::WriteAllText($manifestPath, $manifestBackup)
+        }
+        if ($null -ne $lockBackup) {
+            [System.IO.File]::WriteAllText($lockPath, $lockBackup)
+        }
     }
     Pop-Location
+}
+if ($keepInjection -and $patched -ne $manifestBackup) {
+    Write-Host "Cargo.toml and Cargo.lock now record $($resolved.Version); commit them with this change."
 }
 if ($exitCode -ne 0) {
     exit $exitCode

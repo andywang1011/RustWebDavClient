@@ -95,18 +95,20 @@ cargo build --release
 
 程序版本（exe 文件属性中的「文件版本 / 产品版本」和「关于」对话框中的版本）跟随 Git tag，不需要手动修改 `Cargo.toml`：
 
-| 构建方式                    | 版本来源                                                                                                   |
-| ----------------------- | ------------------------------------------------------------------------------------------------------ |
-| 本地 `.\build-winfsp.ps1` | 脚本读取当前 HEAD 上的 `vMAJOR.MINOR.PATCH` tag，临时写入 `Cargo.toml` 后构建，结束自动还原；HEAD 无版本 tag 时用 `Cargo.toml` 的原版本 |
-| 直接 `cargo build`        | 始终使用 `Cargo.toml` 的 `version`（不读取 git tag）                                                             |
-| GitHub Actions          | 触发构建的 `v*` tag（去掉 `v` 前缀）经 `RUSTWEBDAVCLIENT_VERSION` 注入；手动触发时用 `Cargo.toml` 的版本                       |
+| 构建方式                    | 版本来源                                                                                                                          |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| 本地 `.\build-winfsp.ps1` | `git describe --tags --abbrev=0` 取离 HEAD 最近的 `vMAJOR.MINOR.PATCH` tag（HEAD 自身有 tag 就用它，否则继承最近一次发布），写入 `Cargo.toml` 后构建；成功保留、失败还原                     |
+| 直接 `cargo build`        | 用 `Cargo.toml` 的 `version`，即上次脚本注入后留下的版本                                                                                       |
+| GitHub Actions          | 触发构建的 `v*` tag（去掉 `v` 前缀）经 `RUSTWEBDAVCLIENT_VERSION` 注入；手动触发时用 `Cargo.toml` 的版本                                        |
 
 要点：
 
-- tag 必须精确指向当前 HEAD（`git tag --points-at HEAD`），普通提交不会继承邻近旧 tag 的版本。
+- 版本只需要存在于历史上：`v0.1.7` 之后再提交若干次，本地构建仍是 `0.1.7`，脚本会额外打印 `HEAD is N commit(s) past v0.1.7` 提醒该打新 tag；不会再回落到 `Cargo.toml` 里的旧版本。
+- 仓库里一个 `v*` tag 都没有时（新克隆未拉 tag、或还没发布过），脚本打印红色 `BUILD ABORTED: no version tag found` 并 `exit 1`，不会产出错版本号的 exe。
+- 构建成功后脚本不再还原：`Cargo.toml` 与 `Cargo.lock` 保留注入的版本，`git status` 会显示这两处改动，随下次提交一起带上；只有构建失败才回滚，工作区不会停在半改状态。
 - 版本同时写入 Windows VERSIONINFO 和「关于」对话框，两处始终一致；`Cargo` 的 `Compiling rustwebdavclient vX` 行也显示同一版本。
-- 本地示例：在目标提交执行 `git tag v0.1.5` 后运行 `.\build-winfsp.ps1`，产出的 exe 版本即为 `0.1.5`；切走或删除 tag 后重建会回到 `Cargo.toml` 版本。
-- `build-winfsp.ps1` 打印 `Building version`（含来源）和构建后从 exe 读取的 `Embedded version`，两者应一致；脚本会临时改写 `Cargo.toml` 与 `Cargo.lock` 并在 `finally` 中还原，不会留下工作区改动。
+- 本地示例：`v0.1.7` 打在 HEAD 上时构建，exe 版本为 `0.1.7`；之后再提交一个改动重新构建，版本仍是 `0.1.7`，并提示落后 1 个提交。
+- `build-winfsp.ps1` 打印 `Building version`（含来源 tag）和构建后从 exe 读取的 `Embedded version`，两者应一致。
 - 发布时推送 tag（如 `git push origin v0.1.5`）即触发 Actions 构建并创建对应的 GitHub Release。
 
 ## 使用方法
