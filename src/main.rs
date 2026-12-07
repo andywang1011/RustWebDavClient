@@ -12,6 +12,7 @@ mod app;
 mod config;
 mod crypto;
 mod diag;
+mod gui_instance;
 mod i18n;
 mod logging;
 mod message_window;
@@ -113,6 +114,13 @@ fn main() {
         return;
     }
 
+    // Only one GUI may run at a time. The named-mutex check is atomic, so two
+    // simultaneous launches cannot both pass. A duplicate exits quietly: the
+    // existing window is the user's focus and a dialog here would be noise.
+    let Some(_gui_guard) = gui_instance::Guard::acquire() else {
+        diag::log_info(&t!("log-gui-already-running").to_string());
+        return;
+    };
     if let Err(error) = run_gui() {
         diag::show_error(
             "RustWebDavClient",

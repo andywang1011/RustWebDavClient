@@ -11,6 +11,7 @@ RustWebDavClient 是一个面向 Windows 的轻量级 WebDAV 桌面客户端。�
 - 通过 WinFsp 将 WebDAV 服务挂载为 Windows 网络磁盘，并支持写入回传。
 - 服务级「自动挂载」与全局「开机挂载」，由常驻守护进程负责崩溃恢复。
 - 配置保存在程序同目录的 `connections.json`，密码和令牌使用 Windows DPAPI 加密。
+- 图形界面单实例运行：重复启动时第二个进程会静默退出，避免多窗口各自连接同一服务。
 - 运行日志写入 `%USERPROFILE%\.RustWebDavClient\logs\YYYYMMDD.log`，便于排查挂载与写回问题；「服务」菜单中的「打开日志」可直接打开该文件夹。
 - 界面文案、错误前缀与后台日志通过 cpui 的 Fluent i18n 管理，当前提供简体中文（`locales/zh-CN/app.ftl`）。
 

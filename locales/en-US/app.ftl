@@ -284,6 +284,7 @@ log-mount-start-failed = Mount process failed to start
 log-child-crashed = Mount process crashed
 log-watch-end = Watch thread exiting
 log-already-running = An autostart instance is already running
+log-gui-already-running = A GUI instance is already running; this launch was skipped
 log-no-winfsp = WinFsp not detected; auto-mount not started
 log-autostart-start = Auto-mount supervisor started
 log-watch-started = Service watch started

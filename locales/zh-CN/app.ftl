@@ -284,6 +284,7 @@ log-mount-start-failed = 挂载进程启动失败
 log-child-crashed = 挂载进程异常退出
 log-watch-end = 守护线程退出
 log-already-running = 已有 autostart 实例在运行
+log-gui-already-running = 已有图形界面在运行，本次启动已跳过
 log-no-winfsp = 未检测到 WinFsp，自动挂载未启动
 log-autostart-start = 自动挂载守护启动
 log-watch-started = 已启动服务守护
