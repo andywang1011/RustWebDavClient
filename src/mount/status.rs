@@ -86,6 +86,15 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Milliseconds since the Unix epoch. Refresh requests use this resolution so
+/// two clicks in the same second are both honoured.
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 pub fn spool_dir() -> PathBuf {
     std::env::temp_dir().join("RustWebDavClient-spool")
 }
@@ -152,6 +161,54 @@ pub fn take_suppression(id: &str, pid: u32) -> bool {
     take_suppression_at(&suppress_dir(), id, pid, now_secs())
 }
 
+/// A GUI request to drop the directory cache of a mounted service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshRequest {
+    /// Milliseconds since the Unix epoch.
+    pub ts: u64,
+}
+
+pub fn refresh_dir() -> PathBuf {
+    spool_dir().join("refresh")
+}
+
+fn refresh_path_at(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{}.json", sanitize_id(id)))
+}
+
+/// Ask whichever process mounts `id` to discard its cached listings.
+pub fn request_refresh_at(dir: &Path, id: &str) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let payload = serde_json::to_vec(&RefreshRequest { ts: now_millis() })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    fs::write(refresh_path_at(dir, id), payload)
+}
+
+pub fn request_refresh(id: &str) -> io::Result<()> {
+    request_refresh_at(&refresh_dir(), id)
+}
+
+/// Consume a request from `since` onwards, returning its timestamp.
+///
+/// The file is removed either way: a request older than the last honoured one
+/// was already applied (or was written while nothing was mounted, in which
+/// case the cache is empty anyway), so leaving it behind would only make the
+/// next mount repeat the work. Equal timestamps are honoured: two clicks can
+/// share a millisecond, and both of them asked for a refresh.
+pub fn take_refresh_at(dir: &Path, id: &str, since: u64) -> Option<u64> {
+    let path = refresh_path_at(dir, id);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return None;
+    };
+    let parsed = serde_json::from_str::<RefreshRequest>(&text).ok();
+    let _ = fs::remove_file(&path);
+    parsed.map(|request| request.ts).filter(|ts| *ts >= since)
+}
+
+pub fn take_refresh(id: &str, since: u64) -> Option<u64> {
+    take_refresh_at(&refresh_dir(), id, since)
+}
+
 /// Supervisor-wide idle marker. Written when the supervisor exits because
 /// every watched service was intentionally unmounted. The GUI honours it so
 /// it does not immediately spawn a replacement (which would remount the very
@@ -200,7 +257,7 @@ pub fn is_idle() -> bool {
 }
 
 /// Keep status file names inside the directory and ASCII-safe.
-fn sanitize_id(id: &str) -> String {
+pub(crate) fn sanitize_id(id: &str) -> String {
     let safe: String = id
         .chars()
         .map(|ch| {
@@ -529,8 +586,9 @@ mod tests {
     use super::{
         MountState, MountStatus, SUPPRESS_TTL_SECS, Suppression, clear_idle_at, collect_at,
         idle_marker_path_at, is_fresh, is_idle_at, is_valid, now_secs, process_alive,
-        process_creation_unix, read_status_at, remove_status_at, suppression_path_at,
-        take_suppression_at, write_idle_at, write_status_at, write_suppression_at,
+        process_creation_unix, read_status_at, refresh_path_at, remove_status_at,
+        request_refresh_at, suppression_path_at, take_refresh_at, take_suppression_at,
+        write_idle_at, write_status_at, write_suppression_at,
     };
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -719,6 +777,43 @@ mod tests {
         std::fs::write(suppression_path_at(&dir, "svc_a"), "{ not json").expect("write");
         assert!(!take_suppression_at(&dir, "svc_a", 1, now_secs()));
         assert!(!suppression_path_at(&dir, "svc_a").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_refresh_request_is_honoured_once() {
+        let dir = temp_dir();
+        let refresh = dir.join("refresh");
+        request_refresh_at(&refresh, "svc_a").expect("write request");
+
+        let first = take_refresh_at(&refresh, "svc_a", 0).expect("first read");
+        assert!(first > 0);
+        assert!(
+            !refresh_path_at(&refresh, "svc_a").exists(),
+            "a request is consumed by the read that honours it"
+        );
+        assert!(
+            take_refresh_at(&refresh, "svc_a", 0).is_none(),
+            "the same request must not be applied twice"
+        );
+
+        // A request the caller has already passed is dropped, not replayed:
+        // that is what keeps a second click after a slow tick from being
+        // silently swallowed while still not repeating old work.
+        request_refresh_at(&refresh, "svc_a").expect("second request");
+        assert!(take_refresh_at(&refresh, "svc_a", u64::MAX).is_none());
+        assert!(!refresh_path_at(&refresh, "svc_a").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn corrupt_refresh_marker_is_discarded() {
+        let dir = temp_dir();
+        let refresh = dir.join("refresh");
+        std::fs::create_dir_all(&refresh).expect("create refresh dir");
+        std::fs::write(refresh_path_at(&refresh, "svc_a"), "{ not json").expect("write");
+        assert!(take_refresh_at(&refresh, "svc_a", 0).is_none());
+        assert!(!refresh_path_at(&refresh, "svc_a").exists());
         std::fs::remove_dir_all(dir).ok();
     }
 

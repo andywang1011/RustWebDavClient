@@ -24,6 +24,62 @@ impl AuthKind {
     }
 }
 
+/// How much of the dataset a mounted drive keeps on the local disk.
+///
+/// The variants follow the familiar rclone VFS cache modes. `Off` and
+/// `Minimal` never queue a failed upload: the PUT error goes straight back to
+/// the application and the handle's buffer is discarded on close. `Writes`
+/// and `Full` keep the buffer and retry it in the background.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheMode {
+    /// Write straight through; nothing survives the handle.
+    Off,
+    /// Reserved for a read cache, which this build does not implement.
+    /// Kept in the enum so a later release can enable it without a config
+    /// migration; the form never offers it.
+    #[allow(dead_code)]
+    Minimal,
+    /// Keep un-uploaded writes and retry them. The pre-0.1.8 behaviour.
+    #[default]
+    Writes,
+    /// Reserved together with [`Self::Minimal`].
+    #[allow(dead_code)]
+    Full,
+}
+
+impl CacheMode {
+    /// Localized display name.
+    pub fn label(self) -> String {
+        match self {
+            Self::Off => t!("cache-mode-off").to_string(),
+            Self::Minimal => t!("cache-mode-minimal").to_string(),
+            Self::Writes => t!("cache-mode-writes").to_string(),
+            Self::Full => t!("cache-mode-full").to_string(),
+        }
+    }
+
+    /// Modes the form offers today.
+    ///
+    /// `Minimal` and `Full` only differ from `Off` and `Writes` by a local
+    /// read cache, which this build does not implement. Offering them would
+    /// promise behaviour the drive cannot deliver, so they stay in the enum
+    /// until such a cache ships.
+    pub fn choices() -> Vec<(Self, String)> {
+        [Self::Off, Self::Writes]
+            .into_iter()
+            .map(|mode| (mode, mode.label()))
+            .collect()
+    }
+
+    /// Whether a failed upload is kept on disk and retried. When this is
+    /// false the write buffer is a transaction: it never outlives the handle
+    /// and never appears in `pending.json`.
+    pub fn keeps_write_cache(self) -> bool {
+        matches!(self, Self::Writes | Self::Full)
+    }
+}
+
 /// Persisted connection settings.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionProfile {
@@ -43,6 +99,14 @@ pub struct ConnectionProfile {
     /// Preferred drive letter, e.g. `X:`. Empty means "choose automatically".
     #[serde(default)]
     pub drive: String,
+    /// Local caching mode. Absent (older config files) means `writes`, which
+    /// is exactly how those versions behaved.
+    #[serde(default)]
+    pub cache_mode: CacheMode,
+    /// A mode switch the user chose to postpone until the write queue drains.
+    /// Applied by the GUI once that service has no queued uploads left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_cache_mode: Option<CacheMode>,
 }
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -83,4 +147,49 @@ pub struct DavItem {
     /// Retained for conditional requests / change tracking.
     #[allow(dead_code)]
     pub etag: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_cache_mode_keeps_the_old_behaviour() {
+        let mut value = serde_json::to_value(ConnectionProfile::default()).expect("profile json");
+        value.as_object_mut().expect("object").remove("cache_mode");
+        let profile: ConnectionProfile = serde_json::from_value(value).expect("legacy profile");
+        assert_eq!(profile.cache_mode, CacheMode::Writes);
+        assert!(profile.pending_cache_mode.is_none());
+    }
+
+    #[test]
+    fn cache_modes_round_trip_as_lowercase_names() {
+        for (mode, name) in [
+            (CacheMode::Off, "\"off\""),
+            (CacheMode::Minimal, "\"minimal\""),
+            (CacheMode::Writes, "\"writes\""),
+            (CacheMode::Full, "\"full\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).expect("encode"), name);
+            let decoded: CacheMode = serde_json::from_str(name).expect("decode");
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
+    fn only_writes_and_full_keep_a_failed_upload() {
+        assert!(!CacheMode::Off.keeps_write_cache());
+        assert!(!CacheMode::Minimal.keeps_write_cache());
+        assert!(CacheMode::Writes.keeps_write_cache());
+        assert!(CacheMode::Full.keeps_write_cache());
+    }
+
+    #[test]
+    fn the_form_offers_only_modes_this_build_can_honour() {
+        let offered: Vec<CacheMode> = CacheMode::choices()
+            .into_iter()
+            .map(|(mode, _)| mode)
+            .collect();
+        assert_eq!(offered, vec![CacheMode::Off, CacheMode::Writes]);
+    }
 }

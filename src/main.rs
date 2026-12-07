@@ -186,6 +186,9 @@ fn mount_args(args: &[String]) -> Option<MountArgs> {
 
 fn run_gui() -> Result<(), cpui::Error> {
     let config = config::load();
+    // A service deleted while the GUI was not running cannot clean up after
+    // itself; drop any cache directory whose id is no longer configured.
+    crate::mount::sweep_service_caches(&config.profiles);
     let (light, dark) = ui::theme::themes();
     // A side picked from the menu bar wins over the system setting; without
     // one the window keeps following Windows.

@@ -2,7 +2,7 @@
 //! spool while a file is being written); writes are spooled to a temporary
 //! file and flushed to the server with PUT on `flush`.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write as IoWrite};
@@ -23,9 +23,12 @@ use windows::Win32::Foundation::{
 };
 
 use crate::mount::MountFailure;
+use crate::mount::spool::{self, hash_path};
+use crate::mount::status;
 use crate::mount::writeback::{ItemCache, WritebackManager};
 use crate::webdav::{
-    ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent, parse_filetime,
+    CacheMode, ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent,
+    parse_filetime,
 };
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -103,15 +106,6 @@ fn root_item() -> DavItem {
     }
 }
 
-fn hash_path(path: &str) -> u64 {
-    let mut value = 0xcbf2_9ce4_8422_2325u64;
-    for byte in path.bytes() {
-        value ^= byte as u64;
-        value = value.wrapping_mul(0x100_0000_01b3);
-    }
-    value
-}
-
 fn file_info_with_size(item: &DavItem, size: u64) -> FileInfo {
     // WebDAV only exposes a modification timestamp (`DAV:getlastmodified`).
     // Populate the Windows timestamps from it so Explorer shows dates; if the
@@ -181,6 +175,10 @@ struct DavFs {
     client: Arc<DavClient>,
     cache: ItemCache,
     spool_dir: PathBuf,
+    /// Handle-scoped write buffers for the direct cache modes.
+    txn_dir: PathBuf,
+    /// Governs whether a write buffer is a retryable spool or a transaction.
+    mode: CacheMode,
     writebacks: Arc<WritebackManager>,
     volume_label: String,
 }
@@ -189,6 +187,8 @@ impl DavFs {
     fn new(
         client: Arc<DavClient>,
         spool_dir: PathBuf,
+        txn_dir: PathBuf,
+        mode: CacheMode,
         cache: ItemCache,
         writebacks: Arc<WritebackManager>,
         volume_label: String,
@@ -197,20 +197,24 @@ impl DavFs {
             client,
             cache,
             spool_dir,
+            txn_dir,
+            mode,
             writebacks,
             volume_label,
         }
     }
 
+    /// Listing for `path`, cached for at most `DIRECTORY_TTL`.
+    ///
+    /// An expired entry is refetched rather than served: a stale listing hides
+    /// another client's changes, and the whole point of the TTL is to put an
+    /// upper bound on that window.
     fn list(&self, path: &str) -> Result<Vec<DavItem>> {
-        if let Some(items) = self.cache.read().unwrap().get(path).cloned() {
+        if let Some(items) = self.cache.get(path) {
             return Ok(items);
         }
         let items = self.client.list(path, 1).map_err(map_dav_error)?;
-        self.cache
-            .write()
-            .unwrap()
-            .insert(path.to_owned(), items.clone());
+        self.cache.put(path, items.clone());
         Ok(items)
     }
 
@@ -230,27 +234,113 @@ impl DavFs {
         self.writebacks.invalidate_cache(path);
     }
 
-    fn spool_path(&self, path: &str) -> PathBuf {
-        self.spool_dir.join(format!("{:016x}.tmp", hash_path(path)))
-    }
-
-    /// Ensure a writable local copy exists. Missing remote files start empty.
-    fn ensure_spool(&self, path: &str) -> Result<PathBuf> {
-        let spool = self.spool_path(path);
-        if spool.exists() {
-            return Ok(spool);
-        }
-        match self.client.download(path, &spool, |_, _| {}) {
-            Ok(()) => Ok(spool),
-            Err(DavError::Http { status: 404, .. }) => {
-                File::create(&spool).map_err(io_error)?;
-                Ok(spool)
+    /// Ensure this write handle owns a local copy.
+    ///
+    /// A queued spool for the same path is adopted: its bytes are the user's
+    /// last failed upload, so they must not be thrown away. Adoption removes
+    /// the queue entry because the handle now owns the upload. Any other
+    /// leftover file is ignored; only a freshly reserved name is used.
+    fn acquire_spool(&self, path: &str) -> Result<(PathBuf, bool)> {
+        if let Some(spool_file) = self.writebacks.pending_for_path(path) {
+            let previous = self.spool_dir.join(&spool_file);
+            if previous.exists() {
+                if let Some(spool) = spool::adopt_spool(&self.spool_dir, path, &previous) {
+                    self.writebacks.forget(&spool_file);
+                    crate::diag::log_line(
+                        &serde_json::json!({
+                            "event": "spool_adopted",
+                            "path": path,
+                            "file": spool_file,
+                        })
+                        .to_string(),
+                    );
+                    return Ok((spool, true));
+                }
+            } else {
+                self.writebacks.forget(&spool_file);
             }
-            Err(error) => Err(map_dav_error(error)),
+        }
+        let spool = spool::download_spool(&self.spool_dir, path, |destination| {
+            self.client.download(path, destination, |_, _| {})
+        })
+        .map_err(map_dav_error)?;
+        Ok((spool, false))
+    }
+
+    /// Reserve the local buffer a write handle will edit.
+    ///
+    /// Cached modes take over an un-uploaded edit when one exists, otherwise
+    /// download the current remote copy: the buffer must hold the whole file,
+    /// because `flush` PUTs it back complete.
+    ///
+    /// Direct modes always start from an empty buffer. They do not touch a
+    /// queued upload here: a handle may be opened with write access and never
+    /// write a byte, and dropping someone's unsent edit for that would be
+    /// data loss. The first actual write supersedes it instead.
+    fn open_write_buffer(&self, path: &str) -> Result<(PathBuf, bool)> {
+        if self.mode.keeps_write_cache() {
+            return self.acquire_spool(path);
+        }
+        let buffer = spool::reserve_spool(&self.txn_dir, path).map_err(io_error)?;
+        Ok((buffer, false))
+    }
+
+    /// Reserve a fresh, empty buffer for a path whose old contents are being
+    /// replaced.
+    ///
+    /// `create` and `overwrite` both discard what was there, so downloading
+    /// the remote copy first would only throw it away. A queued upload for the
+    /// same path is obsolete too: this handle now owns the content.
+    fn reserve_replacement_buffer(&self, path: &str) -> Result<PathBuf> {
+        self.writebacks.cancel_path(path);
+        let dir = if self.mode.keeps_write_cache() {
+            &self.spool_dir
+        } else {
+            &self.txn_dir
+        };
+        spool::reserve_spool(dir, path).map_err(io_error)
+    }
+
+    /// Size a write handle reports to Windows.
+    ///
+    /// A cached buffer always holds the whole file. A direct buffer only holds
+    /// the bytes this handle wrote, so an untouched one must still report the
+    /// remote size or the application would see a 0-byte file and truncate it.
+    fn handle_size(&self, state: &HandleState, item: &DavItem) -> u64 {
+        let buffered = state.spool.as_ref().and_then(|path| Self::spool_size(path));
+        if self.mode.keeps_write_cache() || state.dirty {
+            buffered.unwrap_or_else(|| item.size.unwrap_or(0))
+        } else if item.is_dir {
+            0
+        } else {
+            item.size.unwrap_or(0)
         }
     }
 
-    fn spool_size(path: &PathBuf) -> Option<u64> {
+    /// Fill an empty direct-mode buffer with the current server copy.
+    ///
+    /// Direct buffers start empty because they only hold what one handle
+    /// wrote. A partial update, or a truncate that keeps a prefix, still needs
+    /// the original bytes; without them the upload would put zeros over data
+    /// that already exists on the server.
+    fn fill_direct_base(&self, path: &str, spool: &Path) -> Result<()> {
+        if Self::spool_size(spool).unwrap_or(0) > 0 {
+            return Ok(());
+        }
+        match self.client.download(path, spool, |_, _| {}) {
+            Ok(()) => Ok(()),
+            // A missing remote file has no base to preserve.
+            Err(DavError::Http { status: 404, .. }) => Ok(()),
+            Err(error) => {
+                // A half-downloaded base must never become the upload source.
+                let _ = std::fs::remove_file(spool);
+                let _ = File::create(spool);
+                Err(map_dav_error(error))
+            }
+        }
+    }
+
+    fn spool_size(path: &Path) -> Option<u64> {
         std::fs::metadata(path).ok().map(|meta| meta.len())
     }
 
@@ -270,27 +360,22 @@ impl DavFs {
 
     /// Submit through the retry manager: a failed PUT keeps the spool and is
     /// persisted for background retry, so no written bytes are discarded.
-    fn commit_spool(&self, path: &str, spool: &Path) -> std::result::Result<(), DavError> {
-        self.writebacks.submit(path, spool)
+    fn commit_spool(
+        &self,
+        path: &str,
+        spool: &Path,
+        retain: bool,
+    ) -> std::result::Result<(), DavError> {
+        self.writebacks.submit(path, spool, retain)
     }
 
     fn info_for_handle(&self, handle: &Handle) -> Result<FileInfo> {
         let path = handle.path();
         let item = self.item_for_path(&path);
-        let size = handle
-            .state
-            .lock()
-            .unwrap()
-            .spool
-            .as_ref()
-            .and_then(Self::spool_size)
-            .unwrap_or_else(|| {
-                if item.is_dir {
-                    0
-                } else {
-                    item.size.unwrap_or(0)
-                }
-            });
+        let size = {
+            let state = handle.state.lock().unwrap();
+            self.handle_size(&state, &item)
+        };
         Ok(file_info_with_size(&item, size))
     }
 }
@@ -323,16 +408,14 @@ impl FileSystemContext for DavFs {
         let item = self.lookup(&path)?;
         let mut state = HandleState::default();
         if !item.is_dir && granted_access & FILE_WRITE_BITS != 0 {
-            state.spool = Some(self.ensure_spool(&path)?);
+            let (buffer, adopted) = self.open_write_buffer(&path)?;
+            state.spool = Some(buffer);
+            // Adopted bytes are an un-uploaded edit; closing without flushing
+            // must still commit them.
+            state.dirty = adopted;
         }
-        *file_info.as_mut() = file_info_with_size(
-            &item,
-            state
-                .spool
-                .as_ref()
-                .and_then(Self::spool_size)
-                .unwrap_or_else(|| item.size.unwrap_or(0)),
-        );
+        let size = self.handle_size(&state, &item);
+        *file_info.as_mut() = file_info_with_size(&item, size);
         set_open_name(file_info, file_name, &item);
         Ok(Handle {
             path: RwLock::new(path),
@@ -365,8 +448,8 @@ impl FileSystemContext for DavFs {
             }
             root_item()
         } else {
-            let spool = self.spool_path(&path);
-            File::create(&spool).map_err(io_error)?;
+            // A brand-new file supersedes any failed upload for this path.
+            let spool = self.reserve_replacement_buffer(&path)?;
             state.spool = Some(spool);
             state.dirty = true;
             self.lookup(&path).unwrap_or_else(|_| DavItem {
@@ -409,9 +492,33 @@ impl FileSystemContext for DavFs {
                 self.writebacks.cancel(spool);
             }
         } else if dirty && let Some(spool) = &spool {
-            match self.commit_spool(&path, spool) {
-                Ok(()) => self.invalidate(&path),
-                Err(error) => self.writebacks.notify_failure(&path, &error),
+            if self.mode.keeps_write_cache() {
+                match self.commit_spool(&path, spool, false) {
+                    Ok(()) => self.invalidate(&path),
+                    Err(error) => self.writebacks.notify_failure(&path, &error),
+                }
+            } else {
+                // Direct mode: WinFsp may skip flush, so this is the last
+                // chance to send the bytes. The buffer always dies here —
+                // there is no queue to retry from, and the user is told so.
+                match self.client.upload(&path, spool, |_, _| {}) {
+                    Ok(()) => self.invalidate(&path),
+                    Err(error) => {
+                        self.writebacks
+                            .notify_discarded(&path, &self.mode.label(), &error);
+                    }
+                }
+                let _ = std::fs::remove_file(spool);
+            }
+        } else if let Some(spool) = &spool {
+            // Read-only or already-uploaded handle: the file is dead weight
+            // unless the retry queue still owns it. A direct buffer is always
+            // dead weight, because nothing ever queues it.
+            let queued = self.writebacks.contains_spool(spool);
+            if !self.mode.keeps_write_cache()
+                || spool::disposition(dirty, queued) == spool::Disposition::Remove
+            {
+                let _ = std::fs::remove_file(spool);
             }
         }
     }
@@ -425,9 +532,19 @@ impl FileSystemContext for DavFs {
             (context.path(), state.spool.clone(), state.dirty)
         };
         if let (Some(spool), true) = (spool, dirty) {
-            // The NTSTATUS returned here is the application-visible error
-            // report; the retry manager also logs and queues the failure.
-            self.commit_spool(&path, &spool).map_err(map_dav_error)?;
+            if self.mode.keeps_write_cache() {
+                // The NTSTATUS returned here is the application-visible error
+                // report; the retry manager also logs and queues the failure.
+                self.commit_spool(&path, &spool, true)
+                    .map_err(map_dav_error)?;
+            } else {
+                // Direct mode: there is no queue, so the error goes straight
+                // back to the application. The buffer stays until the handle
+                // closes, which lets a retry resend these exact bytes.
+                self.client
+                    .upload(&path, &spool, |_, _| {})
+                    .map_err(map_dav_error)?;
+            }
             context.state.lock().unwrap().dirty = false;
             self.invalidate(&path);
         }
@@ -481,11 +598,54 @@ impl FileSystemContext for DavFs {
         if context.is_dir {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
-        if let Some(spool) = context.state.lock().unwrap().spool.clone() {
-            let mut file = File::open(spool).map_err(io_error)?;
-            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-            let read = file.read(buffer).map_err(io_error)?;
-            return Ok(read as u32);
+        let (spool, dirty) = {
+            let state = context.state.lock().unwrap();
+            (state.spool.clone(), state.dirty)
+        };
+        if let Some(spool) = spool {
+            if self.mode.keeps_write_cache() {
+                // Cached modes hold the whole file, so the buffer is the
+                // authoritative copy for this handle.
+                let mut file = File::open(&spool).map_err(io_error)?;
+                file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                let read = file.read(buffer).map_err(io_error)?;
+                return Ok(read as u32);
+            }
+            // Direct modes only hold the bytes this handle wrote. Everything
+            // past that still lives on the server, so a partial buffer must
+            // top up from a Range request instead of faking an EOF.
+            if dirty
+                && let Some(len) = Self::spool_size(&spool)
+                && offset < len
+            {
+                let covered = (buffer.len() as u64).min(len - offset) as usize;
+                let mut file = File::open(&spool).map_err(io_error)?;
+                file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+                let read = file.read(&mut buffer[..covered]).map_err(io_error)?;
+                if read == buffer.len() {
+                    return Ok(read as u32);
+                }
+                let wanted_rest = buffer.len() - read;
+                let mut writer = SliceWriter {
+                    buffer: &mut buffer[read..],
+                };
+                let rest = self
+                    .client
+                    .download_range_to(
+                        &context.path(),
+                        offset + read as u64,
+                        wanted_rest as u64,
+                        &mut writer,
+                    )
+                    .map_err(map_dav_error);
+                return match rest {
+                    Ok(extra) => Ok((read + extra) as u32),
+                    // The bytes we already have are still valid; a failed
+                    // top-up should not turn a readable window into an error.
+                    Err(_) if read > 0 => Ok(read as u32),
+                    Err(error) => Err(error),
+                };
+            }
         }
         let size = self.lookup(&context.path())?.size.unwrap_or(0);
         if offset >= size || buffer.is_empty() {
@@ -515,15 +675,28 @@ impl FileSystemContext for DavFs {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
         let path = context.path();
-        let spool = {
-            let mut state = context.state.lock().unwrap();
-            let spool = match state.spool.clone() {
-                Some(spool) => spool,
-                None => self.ensure_spool(&path)?,
-            };
-            state.spool = Some(spool.clone());
-            spool
+        let (spool, was_dirty) = {
+            let state = context.state.lock().unwrap();
+            (state.spool.clone(), state.dirty)
         };
+        let spool = match spool {
+            Some(spool) => spool,
+            None => self.open_write_buffer(&path)?.0,
+        };
+        context.state.lock().unwrap().spool = Some(spool.clone());
+        if !self.mode.keeps_write_cache() && !was_dirty {
+            // The first bytes of a direct write supersede any queued upload
+            // for this path: replaying those older bytes would win over this.
+            self.writebacks.cancel_path(&path);
+            let effective = if write_to_eof {
+                Self::spool_size(&spool).unwrap_or(0)
+            } else {
+                offset
+            };
+            if effective > 0 {
+                self.fill_direct_base(&path, &spool)?;
+            }
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -556,16 +729,26 @@ impl FileSystemContext for DavFs {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
         let path = context.path();
-        let spool = {
+        let (spool, was_dirty) = {
+            let state = context.state.lock().unwrap();
+            (state.spool.clone(), state.dirty)
+        };
+        let spool = match spool {
+            Some(spool) => spool,
+            None => self.open_write_buffer(&path)?.0,
+        };
+        if !self.mode.keeps_write_cache() && !was_dirty {
+            self.writebacks.cancel_path(&path);
+            // Truncating to a non-zero size keeps a prefix of the original.
+            if new_size > 0 {
+                self.fill_direct_base(&path, &spool)?;
+            }
+        }
+        {
             let mut state = context.state.lock().unwrap();
-            let spool = match state.spool.clone() {
-                Some(spool) => spool,
-                None => self.ensure_spool(&path)?,
-            };
             state.spool = Some(spool.clone());
             state.dirty = true;
-            spool
-        };
+        }
         let file = OpenOptions::new()
             .write(true)
             .open(&spool)
@@ -589,16 +772,15 @@ impl FileSystemContext for DavFs {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
         let path = context.path();
-        let spool = {
+        let spool = match context.state.lock().unwrap().spool.clone() {
+            Some(spool) => spool,
+            None => self.reserve_replacement_buffer(&path)?,
+        };
+        {
             let mut state = context.state.lock().unwrap();
-            let spool = match state.spool.clone() {
-                Some(spool) => spool,
-                None => self.ensure_spool(&path)?,
-            };
             state.spool = Some(spool.clone());
             state.dirty = true;
-            spool
-        };
+        }
         File::create(&spool).map_err(io_error)?;
         let item = self.item_for_path(&path);
         *file_info = file_info_with_size(&item, 0);
@@ -702,15 +884,35 @@ pub fn mount(
         )
     })?;
 
-    let spool_dir = std::env::temp_dir().join("RustWebDavClient-spool");
-    std::fs::create_dir_all(&spool_dir)
+    let spool_root = spool::service_root();
+    let spool_dir = spool::prepare_service_dir(&spool_root, profile)
         .map_err(|e| MountFailure::other(t!("err-spool-dir", error = e.to_string()).to_string()))?;
+    // Pre-upgrade builds kept spool data in a shared temp directory. Only an
+    // empty queue is reclaimed; entries cannot be attributed to a service.
+    spool::cleanup_legacy_temp(&std::env::temp_dir());
 
-    let cache: ItemCache = Arc::new(RwLock::new(HashMap::new()));
+    // Direct-mode buffers die with their handle. Anything older than the
+    // orphan window belongs to a process that was killed before closing it.
+    let txn_dir = spool::txn_dir(&spool_dir);
+    let stale_buffers = spool::gc_orphans(&txn_dir, &HashSet::new(), spool::ORPHAN_MAX_AGE);
+    if stale_buffers > 0 {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "txn_gc",
+                "dir": txn_dir.display().to_string(),
+                "removed": stale_buffers,
+            })
+            .to_string(),
+        );
+    }
+
+    let cache = ItemCache::new();
     let writebacks = Arc::new(
-        WritebackManager::new(client.clone(), spool_dir.clone(), cache.clone()).map_err(|e| {
-            MountFailure::other(t!("err-writeback-init", error = e.to_string()).to_string())
-        })?,
+        WritebackManager::new(client.clone(), spool_dir.clone(), cache.clone())
+            .map_err(|e| {
+                MountFailure::other(t!("err-writeback-init", error = e.to_string()).to_string())
+            })?
+            .with_refresh(status::refresh_dir(), &profile.id),
     );
     writebacks.clone().start();
 
@@ -731,7 +933,15 @@ pub fn mount(
     let volume_label = sanitize_volume_label(&profile.name);
     let mut host: FileSystemHost<DavFs, CoarseGuard> = FileSystemHost::new(
         params,
-        DavFs::new(client, spool_dir, cache, writebacks, volume_label),
+        DavFs::new(
+            client,
+            spool_dir,
+            txn_dir,
+            profile.cache_mode,
+            cache,
+            writebacks,
+            volume_label,
+        ),
     )
     .map_err(|e| {
         MountFailure::other(t!("err-create-filesystem", error = format!("{e:?}")).to_string())

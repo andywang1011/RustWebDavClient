@@ -64,11 +64,17 @@ mod tests {
         cpui::i18n::set_language("zh-CN");
         assert_eq!(t!("badge-unmounted").to_string(), "未挂载");
         assert_eq!(t!("status-items-count", count = 3).to_string(), "3 个项目");
+        assert_eq!(t!("cache-mode-writes").to_string(), "缓存写入（自动重试）");
+        assert_eq!(
+            t!("dlg-cache-switch-body", mode = "off", count = 2).to_string(),
+            "该服务还有 2 个文件没有上传完成。切换到 “off” 后，新的写入将不再排队重试。"
+        );
 
         cpui::i18n::set_language("en-US");
         assert_eq!(t!("badge-unmounted").to_string(), "Not mounted");
         assert_eq!(t!("menu-language").to_string(), "Language");
         assert_eq!(t!("lang-zh-CN").to_string(), "简体中文");
+        assert_eq!(t!("cache-mode-off").to_string(), "No cache (write through)");
 
         cpui::i18n::set_language("zh-CN");
     }

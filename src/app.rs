@@ -23,8 +23,8 @@ use crate::task;
 use crate::ui::theme::{BadgeTone, failed_border};
 use crate::ui::widgets::{badge, banner, kv};
 use crate::webdav::{
-    AuthKind, ConnectionProfile, DavClient, DavItem, ErrorCategory, format_chinese_datetime, join,
-    parent,
+    AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory,
+    format_chinese_datetime, join, parent,
 };
 use crate::worker::{Event, Job, ProbeFailure, Worker};
 
@@ -111,6 +111,8 @@ enum RowAction {
     Edit,
     Mount,
     Unmount,
+    /// Drop the mounted service's cached listings.
+    Refresh,
     Delete,
 }
 
@@ -132,6 +134,22 @@ enum PendingOp {
 struct Pending {
     op: PendingOp,
     until: Instant,
+}
+
+/// A cache-mode change the user has not decided on yet.
+///
+/// Leaving `writes`/`full` for `off`/`minimal` stops new uploads from being
+/// queued, so a service with bytes still waiting would quietly strand them.
+/// The dialog offers to switch now or to keep the current mode until the
+/// queue drains.
+#[derive(Debug, Clone, Copy)]
+struct CacheSwitch {
+    /// Mode currently in use, restored when the user prefers to wait.
+    from: CacheMode,
+    /// Mode the form is asking for.
+    to: CacheMode,
+    /// Uploads still queued for this service.
+    pending: usize,
 }
 
 /// Result of the non-persisted reachability probe for one service.
@@ -320,6 +338,12 @@ pub struct ClientApp {
     settle_until: Option<Instant>,
     browser_profile_id: Option<String>,
     pending_delete_profile: Option<String>,
+    /// A cache-mode change waiting for the user to choose between switching
+    /// now and waiting for the queued uploads to drain.
+    pending_cache_switch: Option<CacheSwitch>,
+    /// Set right before saving a decision the switch dialog already confirmed,
+    /// so `persist_form` does not ask the same question again.
+    cache_switch_confirmed: bool,
 
     // Connection / edit form
     profile_index: usize,
@@ -405,6 +429,8 @@ impl ClientApp {
             settle_until: None,
             browser_profile_id: None,
             pending_delete_profile: None,
+            pending_cache_switch: None,
+            cache_switch_confirmed: false,
             profile_index,
             form,
             drive_choices: Vec::new(),
@@ -508,6 +534,21 @@ impl ClientApp {
         self.start_connect();
     }
 
+    /// Ask the mount process to drop this service's cached listings.
+    ///
+    /// The cache belongs to the mount process, so this only posts a request
+    /// file; the mount picks it up on its next tick. Browsing the drive again
+    /// then re-reads the directory from the server.
+    fn refresh_cache(&mut self, id: &str) {
+        if !self.mount_states.contains_key(id) {
+            return;
+        }
+        self.status = match crate::mount::request_cache_refresh(id) {
+            Ok(()) => t!("status-refresh-requested").to_string(),
+            Err(error) => t!("status-refresh-failed", error = &error.to_string()).to_string(),
+        };
+    }
+
     /// Open the mapped network drive in File Explorer. The live mount status,
     /// rather than the badge text, decides whether the folder exists; a
     /// double-click on an unmounted card only reports why it did nothing.
@@ -543,6 +584,10 @@ impl ClientApp {
             self.config.profiles.push(removed);
             return;
         }
+        // The service is gone from disk, so its owned cache goes with it.
+        // Pending bytes are intentionally discarded: deleting a service means
+        // giving up its unsent writes.
+        crate::mount::remove_service_cache(id);
         self.reachability.remove(id);
         self.probing.remove(id);
         self.pending_ops.remove(id);
@@ -562,6 +607,33 @@ impl ClientApp {
         if form.name.trim().is_empty() {
             form.name = suggest_name(&form.url);
         }
+        // Dropping a write-caching mode stops new uploads from being queued,
+        // so a mounted service with bytes still waiting would strand them.
+        // Ask first; an unmounted service drains at its next mount, which is
+        // safe under the new mode, so it needs no question.
+        let previous = self
+            .config
+            .profiles
+            .get(self.profile_index)
+            .map(|current| (current.id.clone(), current.cache_mode));
+        if !self.cache_switch_confirmed
+            && let Some((id, from)) = previous
+            && self.mount_states.contains_key(&id)
+            && from.keeps_write_cache()
+            && !form.cache_mode.keeps_write_cache()
+        {
+            let pending =
+                crate::mount::service_pending_count(&self.config.profiles[self.profile_index]);
+            if pending > 0 {
+                self.pending_cache_switch = Some(CacheSwitch {
+                    from,
+                    to: form.cache_mode,
+                    pending,
+                });
+                return false;
+            }
+        }
+        self.cache_switch_confirmed = false;
         let index = if self.profile_index == usize::MAX {
             self.config.add_profile(form)
         } else {
@@ -571,11 +643,85 @@ impl ClientApp {
         self.config.last_profile = index;
         self.form = self.config.profiles[index].clone();
         match config::save(&self.config) {
-            Ok(()) => true,
+            Ok(()) => {
+                // Give every saved service its owned cache directory. A live
+                // mount is skipped: its endpoint cannot change underneath the
+                // running process, and the next mount revalidates the target.
+                let profile = self.config.profiles[index].clone();
+                if !self.mount_states.contains_key(&profile.id) {
+                    crate::mount::prepare_service_cache(&profile);
+                }
+                true
+            }
             Err(error) => {
                 self.status = t!("status-save-failed", error = &error.to_string()).to_string();
                 false
             }
+        }
+    }
+
+    /// Switch the mode now, accepting that the queued uploads keep draining
+    /// under the old rules until the service is remounted.
+    fn apply_cache_switch(&mut self) {
+        let Some(switch) = self.pending_cache_switch.take() else {
+            return;
+        };
+        self.form.cache_mode = switch.to;
+        self.form.pending_cache_mode = None;
+        self.cache_switch_confirmed = true;
+        if self.save_service() {
+            self.status = t!("status-cache-mode-set", mode = switch.to.label()).to_string();
+        }
+    }
+
+    /// Keep the mode in use and remember the requested one, so it is applied
+    /// once the queue for this service is empty.
+    fn defer_cache_switch(&mut self) {
+        let Some(switch) = self.pending_cache_switch.take() else {
+            return;
+        };
+        self.form.cache_mode = switch.from;
+        self.form.pending_cache_mode = Some(switch.to);
+        self.cache_switch_confirmed = true;
+        if !self.save_service() {
+            return;
+        }
+        self.status = t!("status-cache-mode-deferred", mode = switch.to.label()).to_string();
+        // A service that is not mounting has nothing to drain; apply now.
+        if !self.mount_states.contains_key(&self.form.id) {
+            self.apply_deferred_cache_modes();
+        }
+    }
+
+    /// Apply a postponed cache-mode change once its service has no uploads
+    /// left. Called from the periodic tick, so it costs one file read only
+    /// for profiles that are actually waiting.
+    fn apply_deferred_cache_modes(&mut self) {
+        let mut changed = false;
+        for index in 0..self.config.profiles.len() {
+            let Some(wanted) = self.config.profiles[index].pending_cache_mode else {
+                continue;
+            };
+            let profile = self.config.profiles[index].clone();
+            // While the service is mounted, wait for the queue. Unmounted
+            // services have no worker, so their queue is drained by the next
+            // mount under the new mode.
+            if self.mount_states.contains_key(&profile.id)
+                && crate::mount::service_pending_count(&profile) > 0
+            {
+                continue;
+            }
+            self.config.profiles[index].cache_mode = wanted;
+            self.config.profiles[index].pending_cache_mode = None;
+            if self.form.id == profile.id {
+                self.form.cache_mode = wanted;
+                self.form.pending_cache_mode = None;
+            }
+            changed = true;
+            self.status = t!("status-cache-mode-set", mode = wanted.label()).to_string();
+        }
+        if changed && let Err(error) = config::save(&self.config) {
+            self.status = t!("status-save-failed", error = &error.to_string()).to_string();
         }
     }
 
@@ -885,10 +1031,20 @@ impl ClientApp {
         for path in stale {
             let _ = fs::remove_file(path);
         }
+        // Every id that drops out of the live set is a mount process that has
+        // just exited. That is the moment its spool can be swept: while the
+        // process lived, a sweep could race with a buffer it was still using.
+        let previous: HashSet<String> = self.mount_states.keys().cloned().collect();
         self.mount_states = live
             .into_iter()
             .map(|status| (status.profile_id.clone(), status))
             .collect();
+        let now: HashSet<String> = self.mount_states.keys().cloned().collect();
+        for id in previous.difference(&now) {
+            if let Some(profile) = self.config.find_by_id(id) {
+                crate::mount::sweep_after_unmount(profile);
+            }
+        }
         for (id, status) in &self.mount_states {
             if status.state == MountState::Failed {
                 self.failures.insert(
@@ -937,6 +1093,8 @@ impl ClientApp {
         let due = self.last_scan.is_none_or(|at| at.elapsed() >= interval);
         if due {
             self.poll_mounts();
+            // Runs on the scan cadence, not every frame: it reads queue files.
+            self.apply_deferred_cache_modes();
         }
         // Keep the supervisor alive while this GUI is open. Without this,
         // killing every RustWebDavClient.exe (supervisor included) leaves later
@@ -1653,16 +1811,45 @@ impl ClientApp {
                                         kv(ui, t!("svc-card-drive"), &service.drive, true);
                                         kv(ui, t!("svc-card-url"), &service.url, true);
                                     });
-                                    // Foot: the automatic-mount switch on its own
-                                    // line, then the actions, which wrap instead
-                                    // of clipping at the card edge.
-                                    ui.switch(&mut toggles[i], t!("svc-auto-mount"))
-                                        .disabled(!winfsp_available)
-                                        .tooltip(if winfsp_available {
-                                            t!("svc-auto-mount-tooltip")
-                                        } else {
-                                            t!("svc-winfsp-unavailable-tooltip")
+                                    // Foot: the automatic-mount switch with the
+                                    // cache refresh beside it, trailing the
+                                    // switch on the same line. Refresh deliberately
+                                    // stays away from Mount: one drops cached
+                                    // listings, the other connects the drive, and
+                                    // the two must not be neighbours. The row keeps
+                                    // the small-control height whether or not the
+                                    // button is drawn, so a mounted card is exactly
+                                    // as tall as an unmounted one.
+                                    ui.row()
+                                        .w_fill()
+                                        .h(theme.control_height_sm)
+                                        .items_center()
+                                        .gap(8)
+                                        .children(|ui| {
+                                            ui.switch(&mut toggles[i], t!("svc-auto-mount"))
+                                                .disabled(!winfsp_available)
+                                                .tooltip(if winfsp_available {
+                                                    t!("svc-auto-mount-tooltip")
+                                                } else {
+                                                    t!("svc-winfsp-unavailable-tooltip")
+                                                });
+                                            ui.spacer();
+                                            // Only a mounted drive has a cache to
+                                            // drop; an unmounted one starts empty.
+                                            if matches!(service.mount, ServiceStatus::Mounted)
+                                                && ui
+                                                    .button(t!("svc-refresh"))
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Refresh)
+                                                    .tooltip(t!("svc-refresh-tooltip"))
+                                                    .clicked()
+                                            {
+                                                action = Some((i, RowAction::Refresh));
+                                            }
                                         });
+                                    // The remaining actions wrap instead of
+                                    // clipping at the card edge.
                                     ui.flow().w_fill().gap(6).children(|ui| {
                                         if ui
                                             .button(t!("svc-configure"))
@@ -1721,9 +1908,12 @@ impl ClientApp {
                                         {
                                             action = Some((i, RowAction::Mount));
                                         }
+                                        // Same outlined look as its neighbours:
+                                        // a borderless ghost button reads as plain
+                                        // text next to three bordered ones.
                                         if ui
                                             .button(t!("svc-delete"))
-                                            .ghost()
+                                            .outline()
                                             .small()
                                             .icon(IconName::Trash)
                                             .tooltip(t!("svc-delete-tooltip"))
@@ -1804,6 +1994,7 @@ impl ClientApp {
                         RowAction::OpenFolder => self.open_mounted_directory(&id),
                         RowAction::Edit => self.edit_service(&id),
                         RowAction::Mount => self.mount_service(&id),
+                        RowAction::Refresh => self.refresh_cache(&id),
                         RowAction::Unmount => {
                             if let Err(error) = self.unmount_service(&id) {
                                 self.status =
@@ -1954,6 +2145,11 @@ impl ClientApp {
                         }
                     });
 
+                    ui.field(t!("form-field-cache-mode")).children(|ui| {
+                        ui.select(&mut self.form.cache_mode, &CacheMode::choices())
+                            .w_fill();
+                    });
+
                     // The switch and the checkbox carry their own labels, so the
                     // field labels above them only name the row.
                     ui.field(t!("form-field-auto-mount")).children(|ui| {
@@ -1969,6 +2165,18 @@ impl ClientApp {
                     });
                 });
 
+                let cache_hint = match self.form.cache_mode {
+                    CacheMode::Off => t!("form-hint-cache-off").to_string(),
+                    CacheMode::Minimal => t!("form-hint-cache-minimal").to_string(),
+                    CacheMode::Writes => t!("form-hint-cache-writes").to_string(),
+                    CacheMode::Full => t!("form-hint-cache-full").to_string(),
+                };
+                ui.text(cache_hint).muted().text_sm();
+                if let Some(wanted) = self.form.pending_cache_mode {
+                    ui.text(t!("form-hint-cache-pending", mode = wanted.label()))
+                        .muted()
+                        .text_sm();
+                }
                 ui.text(t!("form-hint-auto-mount")).muted().text_sm();
 
                 ui.separator();
@@ -2362,6 +2570,42 @@ impl ClientApp {
                             self.remove_service(&id);
                             ui.close_dialog("delete_service");
                             self.pending_delete_profile = None;
+                        }
+                    });
+                });
+        }
+
+        if let Some(switch) = self.pending_cache_switch {
+            let body = t!(
+                "dlg-cache-switch-body",
+                mode = switch.to.label(),
+                count = switch.pending
+            )
+            .to_string();
+            ui.open_dialog("cache_switch");
+            ui.dialog("cache_switch")
+                .title(t!("dlg-cache-switch-title"))
+                .children(|ui| {
+                    ui.text(&body);
+                    ui.text(t!("dlg-cache-switch-hint")).muted();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui
+                            .button(t!("dlg-cache-switch-wait"))
+                            .outline()
+                            .tooltip(t!("dlg-cache-switch-wait-tooltip"))
+                            .clicked()
+                        {
+                            self.defer_cache_switch();
+                            ui.close_dialog("cache_switch");
+                        }
+                        if ui
+                            .button(t!("dlg-cache-switch-now"))
+                            .primary()
+                            .tooltip(t!("dlg-cache-switch-now-tooltip"))
+                            .clicked()
+                        {
+                            self.apply_cache_switch();
+                            ui.close_dialog("cache_switch");
                         }
                     });
                 });

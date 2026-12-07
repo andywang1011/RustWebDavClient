@@ -22,6 +22,9 @@ pub(crate) mod dll;
 pub(crate) mod writeback;
 
 #[cfg(feature = "winfsp")]
+pub(crate) mod spool;
+
+#[cfg(feature = "winfsp")]
 pub mod winfsp;
 
 use std::process::{Child, Command, Stdio};
@@ -51,6 +54,145 @@ impl MountFailure {
     pub fn other(message: String) -> Self {
         Self::new(message, ErrorCategory::Other)
     }
+}
+
+/// Create or refresh the cache directory owned by one service.
+///
+/// The GUI calls this after saving a profile so a service has a predictable
+/// directory before its first mount. Errors are logged, never surfaced as a
+/// save failure: the mount path retries and reports them with a real error.
+#[cfg(feature = "winfsp")]
+pub fn prepare_service_cache(profile: &ConnectionProfile) {
+    let root = spool::service_root();
+    if let Err(error) = spool::prepare_service_dir(&root, profile) {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "spool_prepare_failed",
+                "id": profile.id,
+                "error": error.to_string(),
+            })
+            .to_string(),
+        );
+    }
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn prepare_service_cache(_profile: &ConnectionProfile) {}
+
+/// Delete the cache directory when the user deletes the service.
+#[cfg(feature = "winfsp")]
+pub fn remove_service_cache(profile_id: &str) {
+    if let Err(error) = spool::remove_service_dir(&spool::service_root(), profile_id) {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "spool_remove_failed",
+                "id": profile_id,
+                "error": error.to_string(),
+            })
+            .to_string(),
+        );
+    }
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn remove_service_cache(_profile_id: &str) {}
+
+/// Remove service directories whose id is no longer in the configuration.
+#[cfg(feature = "winfsp")]
+pub fn sweep_service_caches(profiles: &[ConnectionProfile]) {
+    let keep: std::collections::HashSet<String> = profiles
+        .iter()
+        .map(|profile| status::sanitize_id(&profile.id))
+        .collect();
+    let removed = spool::sweep_unconfigured(&spool::service_root(), &keep);
+    if removed > 0 {
+        crate::diag::log_line(
+            &serde_json::json!({"event": "spool_sweep", "removed": removed}).to_string(),
+        );
+    }
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn sweep_service_caches(_profiles: &[ConnectionProfile]) {}
+
+/// Number of uploads a service still has queued. The GUI uses this to warn
+/// before switching away from a write-caching mode, and to apply a postponed
+/// switch once the queue drains.
+#[cfg(feature = "winfsp")]
+pub fn service_pending_count(profile: &ConnectionProfile) -> usize {
+    let dir = spool::service_dir(&spool::service_root(), &profile.id);
+    spool::pending_count(&dir)
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn service_pending_count(_profile: &ConnectionProfile) -> usize {
+    0
+}
+
+/// Ask the process that mounts `profile_id` to drop its cached directory
+/// listings. The GUI only posts the request; the mount process picks it up on
+/// its next tick, so browsing again re-reads from the server.
+///
+/// Without the winfsp feature nothing can be mounted, so this is a no-op.
+#[cfg(feature = "winfsp")]
+pub fn request_cache_refresh(profile_id: &str) -> std::io::Result<()> {
+    status::request_refresh(profile_id)
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn request_cache_refresh(_profile_id: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Reclaim what an unmount leaves behind.
+///
+/// A mount process sweeps its own leftovers on the next start, so a service
+/// that stays unmounted for weeks would keep them indefinitely. The GUI calls
+/// this once the status file is gone — that is the only moment the process is
+/// certainly dead — and only unreferenced files older than the orphan window
+/// are removed, so a queue entry that is still owed to the server always
+/// survives.
+#[cfg(feature = "winfsp")]
+pub fn sweep_after_unmount(profile: &ConnectionProfile) -> usize {
+    let dir = spool::service_dir(&spool::service_root(), &profile.id);
+    if !dir.is_dir() {
+        return 0;
+    }
+    let Some(keep) = spool::pending_names(&dir) else {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "spool_gc_skipped",
+                "id": profile.id,
+                "reason": "unreadable_queue",
+            })
+            .to_string(),
+        );
+        return 0;
+    };
+    let mut removed = spool::gc_orphans(&dir, &keep, spool::ORPHAN_MAX_AGE);
+    // Direct-mode buffers are never queued, so nothing there is referenced.
+    removed += spool::gc_orphans(
+        &spool::txn_dir(&dir),
+        &std::collections::HashSet::new(),
+        spool::ORPHAN_MAX_AGE,
+    );
+    if removed > 0 {
+        crate::diag::log_line(
+            &serde_json::json!({
+                "event": "spool_gc_unmount",
+                "id": profile.id,
+                "dir": dir.display().to_string(),
+                "removed": removed,
+            })
+            .to_string(),
+        );
+    }
+    removed
+}
+
+#[cfg(not(feature = "winfsp"))]
+pub fn sweep_after_unmount(_profile: &ConnectionProfile) -> usize {
+    0
 }
 
 /// Start a detached, console-free mount subprocess for one service.

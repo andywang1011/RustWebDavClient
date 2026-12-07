@@ -13,7 +13,7 @@ mod xml;
 
 pub use client::DavClient;
 pub use error::{DavError, ErrorCategory};
-pub use model::{AuthKind, ConnectionProfile, DavItem};
+pub use model::{AuthKind, CacheMode, ConnectionProfile, DavItem};
 pub use path::{join, parent};
 
 pub(crate) use http_date::format_chinese_datetime;
