@@ -715,8 +715,16 @@ pub fn mount(
     writebacks.clone().start();
 
     let mut params = VolumeParams::new();
+    // WebDAV backends such as DSM/FNOS are case-sensitive. Without these
+    // flags Windows treats the volume as case-insensitive and upper-cases the
+    // parent directory in rename targets (`\sub\file` -> `\SUB\file`). The
+    // MOVE Destination then points at a non-existent path on the server and
+    // every rename fails. Marking the volume case-sensitive preserves the
+    // exact casing WinFsp passes through from the client.
     params
         .filesystem_name("WebDAV")
+        .case_sensitive_search(true)
+        .case_preserved_names(true)
         .file_info_timeout(1000)
         .dir_info_timeout(1000);
 
