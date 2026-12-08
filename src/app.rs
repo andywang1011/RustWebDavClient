@@ -74,6 +74,24 @@ fn is_settling(until: Option<Instant>, now: Instant) -> bool {
     until.is_some_and(|deadline| now < deadline)
 }
 
+/// The card's cache-refresh button.
+///
+/// Drawn on its own so the caller can put it in a slot as wide as the distance
+/// from the content edge to the delete button's left edge: inside that slot it
+/// starts on exactly the same x as the delete button below.
+fn refresh_button(ui: &mut Ui<'_>, index: usize, action: &mut Option<(usize, RowAction)>) {
+    let response = ui
+        .button(t!("svc-refresh"))
+        .outline()
+        .small()
+        .icon(IconName::Refresh)
+        .tooltip(t!("svc-refresh-tooltip"))
+        .response();
+    if response.clicked() {
+        *action = Some((index, RowAction::Refresh));
+    }
+}
+
 /// Bytes as a one-decimal size in the largest unit that keeps it under 1024.
 ///
 /// The unit stays ASCII in both languages, so the number is the only thing the
@@ -357,6 +375,12 @@ pub struct ClientApp {
     /// Staged size per service, refreshed on a slow tick for the cards and the
     /// edit form.
     cache_usage: HashMap<String, CacheUsage>,
+    /// Distance from the card's content right edge back to the left edge of a
+    /// delete button, measured on the previous frame. While a card shows its
+    /// refresh button, that button is laid out in a slot exactly this wide at
+    /// the end of the row, so it starts on the same x as the delete button
+    /// below it.
+    delete_rail: Option<f32>,
     last_usage_scan: Option<Instant>,
     last_scan: Option<Instant>,
     last_supervisor_check: Option<Instant>,
@@ -453,6 +477,7 @@ impl ClientApp {
             probing: HashSet::new(),
             pending_ops: HashMap::new(),
             cache_usage: HashMap::new(),
+            delete_rail: None,
             last_usage_scan: None,
             last_scan: None,
             last_supervisor_check: None,
@@ -1809,6 +1834,11 @@ impl ClientApp {
                 // Cloned so the card closures below borrow only locals, like
                 // the rest of this block.
                 let usage = self.cache_usage.clone();
+                // Measured last frame: how far the delete button starts from
+                // the card's content right edge. The refresh button uses it as
+                // its slot width so both start on the same x.
+                let delete_rail = self.delete_rail;
+                let mut measured_rail: Option<f32> = None;
                 let mut toggles: Vec<bool> = rows.iter().map(|row| row.auto_mount).collect();
                 let mut action: Option<(usize, RowAction)> = None;
                 let mut card_clicked: Option<usize> = None;
@@ -1892,19 +1922,22 @@ impl ClientApp {
                                         kv(ui, t!("svc-card-url"), &service.url, true);
                                     });
                                     // Foot: the automatic-mount switch on the
-                                    // left, the cache refresh pushed to the far
-                                    // right. Refresh deliberately stays away
-                                    // from Mount: one drops cached listings, the
-                                    // other connects the drive. The row keeps the
-                                    // small-control height whether or not refresh
-                                    // is drawn, so a mounted card is exactly as
-                                    // tall as an unmounted one.
-                                    ui.row()
+                                    // left, the cache refresh on the right.
+                                    // Refresh deliberately stays away from Mount:
+                                    // one drops cached listings, the other
+                                    // connects the drive. Its left edge is pinned
+                                    // to the delete button's below, using the
+                                    // distance measured last frame; the row keeps
+                                    // the small-control height whether or not
+                                    // refresh is drawn, so a mounted card is
+                                    // exactly as tall as an unmounted one.
+                                    let ((), foot) = ui
+                                        .row()
                                         .w_fill()
                                         .h(theme.control_height_sm)
                                         .items_center()
                                         .gap(8)
-                                        .children(|ui| {
+                                        .children_with_response(|ui| {
                                             ui.switch(&mut toggles[i], t!("svc-auto-mount"))
                                                 .disabled(!winfsp_available)
                                                 .tooltip(if winfsp_available {
@@ -1915,20 +1948,35 @@ impl ClientApp {
                                             ui.spacer();
                                             // Only a mounted drive has a cache to
                                             // drop; an unmounted one starts empty.
-                                            if matches!(service.mount, ServiceStatus::Mounted)
-                                                && ui
-                                                    .button(t!("svc-refresh"))
-                                                    .outline()
-                                                    .small()
-                                                    .icon(IconName::Refresh)
-                                                    .tooltip(t!("svc-refresh-tooltip"))
-                                                    .clicked()
-                                            {
-                                                action = Some((i, RowAction::Refresh));
+                                            if matches!(service.mount, ServiceStatus::Mounted) {
+                                                match delete_rail {
+                                                    Some(width) => {
+                                                        // A slot exactly as wide
+                                                        // as the gap between the
+                                                        // content edge and the
+                                                        // delete button puts the
+                                                        // refresh button on the
+                                                        // same x, left-aligned
+                                                        // inside it.
+                                                        ui.container(Style::row().w(width))
+                                                            .children(|ui| {
+                                                                refresh_button(ui, i, &mut action);
+                                                            });
+                                                    }
+                                                    None => refresh_button(ui, i, &mut action),
+                                                }
                                             }
                                         });
-                                    // The remaining actions wrap instead of
-                                    // clipping at the card edge, delete last.
+                                    // One frame of layout is all the measurement
+                                    // needs: the foot row spans the content
+                                    // width, so its right edge is the content
+                                    // edge the delete button is measured from.
+                                    let foot_right = foot.rect().x + foot.rect().w;
+                                    // The four actions wrap instead of clipping
+                                    // at the card edge. Delete keeps its place in
+                                    // the flow, and its left edge is measured
+                                    // here so the refresh button above can start
+                                    // on the same x.
                                     ui.flow().w_fill().gap(6).children(|ui| {
                                         if ui
                                             .button(t!("svc-configure"))
@@ -1990,14 +2038,25 @@ impl ClientApp {
                                         // Same outlined look as its neighbours:
                                         // a borderless ghost button reads as plain
                                         // text next to three bordered ones.
-                                        if ui
+                                        let delete = ui
                                             .button(t!("svc-delete"))
                                             .outline()
                                             .small()
                                             .icon(IconName::Trash)
                                             .tooltip(t!("svc-delete-tooltip"))
-                                            .clicked()
+                                            .response();
+                                        // The distance from the content edge to
+                                        // this button's left edge is the slot the
+                                        // refresh button needs to start here.
+                                        // Both rects are last frame's, so the two
+                                        // numbers describe the same layout.
+                                        if measured_rail.is_none()
+                                            && foot_right > 0.0
+                                            && delete.rect().w > 0.0
                                         {
+                                            measured_rail = Some(foot_right - delete.rect().x);
+                                        }
+                                        if delete.clicked() {
                                             action = Some((i, RowAction::Delete));
                                         }
                                     });
@@ -2013,6 +2072,11 @@ impl ClientApp {
                         }
                     });
                 });
+                // Keep the measurement for the next frame: the refresh slot has
+                // no width until the delete buttons have been laid out once.
+                if let Some(rail) = measured_rail {
+                    self.delete_rail = Some(rail);
+                }
                 if let Some(index) = card_double_clicked {
                     action = Some((index, RowAction::OpenFolder));
                 } else if let Some(index) = card_clicked {
