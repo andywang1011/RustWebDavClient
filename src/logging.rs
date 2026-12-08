@@ -17,11 +17,13 @@
 //! Logging failures are deliberately ignored: diagnostics must never break
 //! startup, mounting or write-back.
 
-use std::ffi::OsStr;
-use std::fs::{OpenOptions, create_dir_all};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, OpenOptions, create_dir_all};
 use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, SYSTEMTIME, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -33,6 +35,13 @@ pub const TAG_AUTOSTART: &str = "AUTOSTART";
 pub const TAG_WRITEBACK: &str = "WRITEBACK";
 
 const INFINITE: u32 = u32::MAX;
+
+/// How many date-rotated log files to keep. Older ones are pruned in place.
+const LOG_RETAIN_COUNT: usize = 14;
+/// Do not scan the log directory on every line; once a minute is plenty.
+const PRUNE_INTERVAL_SECS: u64 = 60;
+/// Unix seconds of the last prune. `0` forces a prune on the first write.
+static LAST_PRUNE: AtomicU64 = AtomicU64::new(0);
 
 /// FNV-1a over the log directory so every process writing the same log shares
 /// one lock. All installations now converge on `%USERPROFILE%`, so keying by
@@ -114,6 +123,73 @@ fn file_name(st: &SYSTEMTIME) -> String {
     format!("{:04}{:02}{:02}.log", st.wYear, st.wMonth, st.wDay)
 }
 
+/// Whether a directory entry is one of our date-rotated logs.
+///
+/// Exactly eight digits plus `.log`, so unrelated files (including a manual
+/// export or a differently named log) are never removed by the prune.
+fn is_date_log(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some(stem) = name.strip_suffix(".log") else {
+        return false;
+    };
+    stem.len() == 8 && stem.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Delete oldest date logs until at most `keep` remain.
+///
+/// `YYYYMMDD.log` sorts chronologically as plain strings, so sorting the
+/// names and dropping the first entries removes the oldest files. Returns
+/// the number actually removed; a missing or unreadable directory is a no-op.
+fn prune_logs(dir: &Path, keep: usize) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut names: Vec<OsString> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+        })
+        .map(|entry| entry.file_name())
+        .filter(|name| is_date_log(name))
+        .collect();
+    if names.len() <= keep {
+        return 0;
+    }
+    names.sort();
+    let mut removed = 0;
+    for name in names.iter().take(names.len() - keep) {
+        if fs::remove_file(dir.join(name)).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Prune at most once per interval. The timestamp is process-local; the
+/// caller holds the shared mutex and `prune_logs` is idempotent, so separate
+/// processes repeating a due prune cannot damage each other's files.
+fn prune_if_due(dir: &Path) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let last = LAST_PRUNE.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < PRUNE_INTERVAL_SECS {
+        return;
+    }
+    if LAST_PRUNE
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        prune_logs(dir, LOG_RETAIN_COUNT);
+    }
+}
+
 /// Write one line into `dir` for the supplied local time. Callers must hold
 /// the process mutex; keeping the time as a parameter makes rotation testable.
 fn write_line(dir: &Path, st: &SYSTEMTIME, tag: &str, content: &str) {
@@ -144,6 +220,9 @@ fn append_to(dir: &Path, tag: &str, content: &str) {
     // have passed while another process held the mutex.
     let st = unsafe { GetLocalTime() };
     write_line(dir, &st, tag, content);
+    // Still under the mutex: all processes share the lock for this dir, so
+    // pruning cannot race another writer's append.
+    prune_if_due(dir);
 }
 
 /// Append one line to today's log file. Failures are ignored by design.
@@ -244,6 +323,70 @@ mod tests {
         assert!(after.contains("after midnight"));
         assert!(!after.contains("before midnight"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn log_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("webdav-log-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test log dir");
+        dir
+    }
+
+    #[test]
+    fn only_date_named_logs_qualify_for_pruning() {
+        let ok = OsStr::new("20261208.log");
+        assert!(is_date_log(ok));
+        assert!(is_date_log(OsStr::new("20260101.log")));
+        assert!(!is_date_log(OsStr::new("2026128.log")));
+        assert!(!is_date_log(OsStr::new("202612081.log")));
+        assert!(!is_date_log(OsStr::new("2026120x.log")));
+        assert!(!is_date_log(OsStr::new("notes.txt")));
+        assert!(!is_date_log(OsStr::new("20261208.log.bak")));
+    }
+
+    #[test]
+    fn prune_keeps_only_the_newest_date_logs() {
+        let dir = log_test_dir("prune");
+        for day in 1..=20 {
+            fs::write(dir.join(format!("202612{day:02}.log")), b"line").expect("seed log");
+        }
+        // A stray file must survive regardless of its name's sort position.
+        fs::write(dir.join("notes.txt"), b"keep").expect("seed note");
+
+        assert_eq!(prune_logs(&dir, LOG_RETAIN_COUNT), 20 - LOG_RETAIN_COUNT);
+
+        for day in 1..=(20 - LOG_RETAIN_COUNT) {
+            assert!(!dir.join(format!("202612{day:02}.log")).exists());
+        }
+        for day in (20 - LOG_RETAIN_COUNT + 1)..=20 {
+            assert!(dir.join(format!("202612{day:02}.log")).exists());
+        }
+        assert!(dir.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_is_a_noop_at_or_below_the_limit() {
+        let dir = log_test_dir("prune-few");
+        for day in 1..=LOG_RETAIN_COUNT {
+            fs::write(dir.join(format!("202612{day:02}.log")), b"line").expect("seed log");
+        }
+        assert_eq!(prune_logs(&dir, LOG_RETAIN_COUNT), 0);
+        assert_eq!(
+            fs::read_dir(&dir)
+                .expect("read dir")
+                .filter_map(Result::ok)
+                .count(),
+            LOG_RETAIN_COUNT
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_ignores_a_missing_directory() {
+        let dir = std::env::temp_dir().join(format!("webdav-log-absent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(prune_logs(&dir, LOG_RETAIN_COUNT), 0);
     }
 
     #[test]

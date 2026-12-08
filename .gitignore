@@ -51,3 +51,13 @@ desktop.ini
 # Local development notes and design records (not distributed)
 docs/
 scripts/
+
+# Local test config with machine-specific paths and profile IDs
+tests/**/config.ps1
+
+# Copied client binary and generated config for the local WebDAV test env.
+# Never versioned: both are machine-specific build artifacts.
+tests/app/
+
+# Python bytecode from the local WebDAV test server
+tests/**/__pycache__/

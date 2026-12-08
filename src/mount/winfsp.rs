@@ -151,11 +151,51 @@ fn set_open_name(file_info: &mut OpenFileInfo, file_name: &U16CStr, item: &DavIt
     file_info.set_normalized_name(wide, Some(b'\\' as u16));
 }
 
+/// Whether a write handle's local buffer already contains the remote bytes.
+///
+/// Opening a file for writing no longer downloads it. The base is fetched
+/// only when the first real operation needs the original content, so a
+/// handle that is merely opened and closed never transfers the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SpoolBase {
+    /// No local copy exists; the remote file is the only source of bytes.
+    #[default]
+    Missing,
+    /// The buffer holds the complete remote file as a base.
+    Remote,
+    /// Local bytes are authoritative; no remote base may be fetched.
+    Complete,
+}
+
 #[derive(Default)]
 struct HandleState {
     spool: Option<PathBuf>,
     dirty: bool,
+    base: SpoolBase,
     delete_on_close: bool,
+}
+
+/// Size a write handle reports to Windows.
+///
+/// A handle with no base must still report the remote size, otherwise an
+/// application sees a zero-byte file and truncates it before the first write.
+fn reported_size(
+    base: SpoolBase,
+    dirty: bool,
+    keeps_cache: bool,
+    buffered: Option<u64>,
+    is_dir: bool,
+    remote: Option<u64>,
+) -> u64 {
+    if is_dir {
+        0
+    } else if base == SpoolBase::Missing && !dirty {
+        remote.unwrap_or(0)
+    } else if keeps_cache || dirty {
+        buffered.unwrap_or_else(|| remote.unwrap_or(0))
+    } else {
+        remote.unwrap_or(0)
+    }
 }
 
 struct Handle {
@@ -234,13 +274,14 @@ impl DavFs {
         self.writebacks.invalidate_cache(path);
     }
 
-    /// Ensure this write handle owns a local copy.
+    /// Reserve this write handle's local buffer, taking over a queued edit.
     ///
     /// A queued spool for the same path is adopted: its bytes are the user's
-    /// last failed upload, so they must not be thrown away. Adoption removes
-    /// the queue entry because the handle now owns the upload. Any other
-    /// leftover file is ignored; only a freshly reserved name is used.
-    fn acquire_spool(&self, path: &str) -> Result<(PathBuf, bool)> {
+    /// last failed upload, so they must not be thrown away and are already a
+    /// complete base. Otherwise only a name is reserved. Opening a handle is
+    /// deliberately cheap; the remote bytes are fetched on the first read or
+    /// write that actually needs them.
+    fn acquire_spool(&self, path: &str) -> Result<(PathBuf, SpoolBase)> {
         if let Some(spool_file) = self.writebacks.pending_for_path(path) {
             let previous = self.spool_dir.join(&spool_file);
             if previous.exists() {
@@ -254,35 +295,27 @@ impl DavFs {
                         })
                         .to_string(),
                     );
-                    return Ok((spool, true));
+                    return Ok((spool, SpoolBase::Complete));
                 }
             } else {
                 self.writebacks.forget(&spool_file);
             }
         }
-        let spool = spool::download_spool(&self.spool_dir, path, |destination| {
-            self.client.download(path, destination, |_, _| {})
-        })
-        .map_err(map_dav_error)?;
-        Ok((spool, false))
+        let spool = spool::reserve_spool(&self.spool_dir, path).map_err(io_error)?;
+        Ok((spool, SpoolBase::Missing))
     }
 
     /// Reserve the local buffer a write handle will edit.
     ///
-    /// Cached modes take over an un-uploaded edit when one exists, otherwise
-    /// download the current remote copy: the buffer must hold the whole file,
-    /// because `flush` PUTs it back complete.
-    ///
-    /// Direct modes always start from an empty buffer. They do not touch a
-    /// queued upload here: a handle may be opened with write access and never
-    /// write a byte, and dropping someone's unsent edit for that would be
-    /// data loss. The first actual write supersedes it instead.
-    fn open_write_buffer(&self, path: &str) -> Result<(PathBuf, bool)> {
+    /// Cached modes take over an un-uploaded edit when one exists. Direct
+    /// modes always start from an empty transaction buffer and leave any
+    /// queued upload alone: the first actual write supersedes it.
+    fn open_write_buffer(&self, path: &str) -> Result<(PathBuf, SpoolBase)> {
         if self.mode.keeps_write_cache() {
             return self.acquire_spool(path);
         }
         let buffer = spool::reserve_spool(&self.txn_dir, path).map_err(io_error)?;
-        Ok((buffer, false))
+        Ok((buffer, SpoolBase::Missing))
     }
 
     /// Reserve a fresh, empty buffer for a path whose old contents are being
@@ -308,36 +341,31 @@ impl DavFs {
     /// remote size or the application would see a 0-byte file and truncate it.
     fn handle_size(&self, state: &HandleState, item: &DavItem) -> u64 {
         let buffered = state.spool.as_ref().and_then(|path| Self::spool_size(path));
-        if self.mode.keeps_write_cache() || state.dirty {
-            buffered.unwrap_or_else(|| item.size.unwrap_or(0))
-        } else if item.is_dir {
-            0
-        } else {
-            item.size.unwrap_or(0)
-        }
+        reported_size(
+            state.base,
+            state.dirty,
+            self.mode.keeps_write_cache(),
+            buffered,
+            item.is_dir,
+            item.size,
+        )
     }
 
-    /// Fill an empty direct-mode buffer with the current server copy.
+    /// Fill an empty write buffer with the current server copy.
     ///
-    /// Direct buffers start empty because they only hold what one handle
-    /// wrote. A partial update, or a truncate that keeps a prefix, still needs
-    /// the original bytes; without them the upload would put zeros over data
-    /// that already exists on the server.
-    fn fill_direct_base(&self, path: &str, spool: &Path) -> Result<()> {
+    /// Both cached and direct buffers start empty. A partial update, a read,
+    /// or a truncate that keeps a prefix still needs the original bytes;
+    /// without them the upload would put zeros over data already on the
+    /// server. `fill_spool` clears partial bytes on failure, so a failed
+    /// attempt never becomes the next operation's base.
+    fn ensure_base(&self, path: &str, spool: &Path) -> Result<()> {
         if Self::spool_size(spool).unwrap_or(0) > 0 {
             return Ok(());
         }
-        match self.client.download(path, spool, |_, _| {}) {
-            Ok(()) => Ok(()),
-            // A missing remote file has no base to preserve.
-            Err(DavError::Http { status: 404, .. }) => Ok(()),
-            Err(error) => {
-                // A half-downloaded base must never become the upload source.
-                let _ = std::fs::remove_file(spool);
-                let _ = File::create(spool);
-                Err(map_dav_error(error))
-            }
-        }
+        spool::fill_spool(spool, |destination| {
+            self.client.download(path, destination, |_, _| {})
+        })
+        .map_err(map_dav_error)
     }
 
     fn spool_size(path: &Path) -> Option<u64> {
@@ -408,11 +436,12 @@ impl FileSystemContext for DavFs {
         let item = self.lookup(&path)?;
         let mut state = HandleState::default();
         if !item.is_dir && granted_access & FILE_WRITE_BITS != 0 {
-            let (buffer, adopted) = self.open_write_buffer(&path)?;
+            let (buffer, base) = self.open_write_buffer(&path)?;
             state.spool = Some(buffer);
+            state.base = base;
             // Adopted bytes are an un-uploaded edit; closing without flushing
-            // must still commit them.
-            state.dirty = adopted;
+            // must still commit them. An empty reservation has no base yet.
+            state.dirty = base == SpoolBase::Complete;
         }
         let size = self.handle_size(&state, &item);
         *file_info.as_mut() = file_info_with_size(&item, size);
@@ -449,8 +478,10 @@ impl FileSystemContext for DavFs {
             root_item()
         } else {
             // A brand-new file supersedes any failed upload for this path.
+            // Its empty buffer is authoritative: there is no remote base.
             let spool = self.reserve_replacement_buffer(&path)?;
             state.spool = Some(spool);
+            state.base = SpoolBase::Complete;
             state.dirty = true;
             self.lookup(&path).unwrap_or_else(|_| DavItem {
                 path: path.clone(),
@@ -598,14 +629,19 @@ impl FileSystemContext for DavFs {
         if context.is_dir {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
-        let (spool, dirty) = {
+        let (spool, dirty, base) = {
             let state = context.state.lock().unwrap();
-            (state.spool.clone(), state.dirty)
+            (state.spool.clone(), state.dirty, state.base)
         };
         if let Some(spool) = spool {
             if self.mode.keeps_write_cache() {
-                // Cached modes hold the whole file, so the buffer is the
-                // authoritative copy for this handle.
+                // An untouched buffer has no base yet; reading it straight
+                // would look like an empty file. Fetch the remote copy once
+                // before serving bytes from the buffer.
+                if base == SpoolBase::Missing {
+                    self.ensure_base(&context.path(), &spool)?;
+                    context.state.lock().unwrap().base = SpoolBase::Remote;
+                }
                 let mut file = File::open(&spool).map_err(io_error)?;
                 file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
                 let read = file.read(buffer).map_err(io_error)?;
@@ -675,27 +711,27 @@ impl FileSystemContext for DavFs {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
         let path = context.path();
-        let (spool, was_dirty) = {
+        let (spool, was_dirty, base) = {
             let state = context.state.lock().unwrap();
-            (state.spool.clone(), state.dirty)
+            (state.spool.clone(), state.dirty, state.base)
         };
-        let spool = match spool {
-            Some(spool) => spool,
-            None => self.open_write_buffer(&path)?.0,
+        let (spool, base) = match spool {
+            Some(spool) => (spool, base),
+            None => self.open_write_buffer(&path)?,
         };
         context.state.lock().unwrap().spool = Some(spool.clone());
-        if !self.mode.keeps_write_cache() && !was_dirty {
-            // The first bytes of a direct write supersede any queued upload
-            // for this path: replaying those older bytes would win over this.
-            self.writebacks.cancel_path(&path);
-            let effective = if write_to_eof {
-                Self::spool_size(&spool).unwrap_or(0)
-            } else {
-                offset
-            };
-            if effective > 0 {
-                self.fill_direct_base(&path, &spool)?;
+        if !was_dirty && base == SpoolBase::Missing {
+            // The first bytes of a write supersede any queued upload for
+            // this path: replaying those older bytes would win over this.
+            // Direct modes have no adoption step, so cancel it here.
+            if !self.mode.keeps_write_cache() {
+                self.writebacks.cancel_path(&path);
             }
+            // Conservatively fetch the remote copy even for an offset-0
+            // write. Without it, a short write would zero the untouched tail
+            // and a PUT would destroy data that still exists on the server.
+            self.ensure_base(&path, &spool)?;
+            context.state.lock().unwrap().base = SpoolBase::Remote;
         }
         let mut file = OpenOptions::new()
             .read(true)
@@ -729,19 +765,26 @@ impl FileSystemContext for DavFs {
             return Err(ntstatus(STATUS_NOT_A_DIRECTORY));
         }
         let path = context.path();
-        let (spool, was_dirty) = {
+        let (spool, was_dirty, base) = {
             let state = context.state.lock().unwrap();
-            (state.spool.clone(), state.dirty)
+            (state.spool.clone(), state.dirty, state.base)
         };
-        let spool = match spool {
-            Some(spool) => spool,
-            None => self.open_write_buffer(&path)?.0,
+        let (spool, base) = match spool {
+            Some(spool) => (spool, base),
+            None => self.open_write_buffer(&path)?,
         };
-        if !self.mode.keeps_write_cache() && !was_dirty {
-            self.writebacks.cancel_path(&path);
-            // Truncating to a non-zero size keeps a prefix of the original.
+        if !was_dirty && base == SpoolBase::Missing {
+            if !self.mode.keeps_write_cache() {
+                self.writebacks.cancel_path(&path);
+            }
+            // Truncating to zero discards the whole remote file, so no base
+            // is needed and none may be fetched. Any other size keeps a
+            // prefix and still needs the original bytes.
             if new_size > 0 {
-                self.fill_direct_base(&path, &spool)?;
+                self.ensure_base(&path, &spool)?;
+                context.state.lock().unwrap().base = SpoolBase::Remote;
+            } else {
+                context.state.lock().unwrap().base = SpoolBase::Complete;
             }
         }
         {
@@ -779,6 +822,7 @@ impl FileSystemContext for DavFs {
         {
             let mut state = context.state.lock().unwrap();
             state.spool = Some(spool.clone());
+            state.base = SpoolBase::Complete;
             state.dirty = true;
         }
         File::create(&spool).map_err(io_error)?;
@@ -964,7 +1008,7 @@ pub fn mount(
 
 #[cfg(test)]
 mod tests {
-    use super::{DavItem, file_info_with_size, sanitize_volume_label};
+    use super::{DavItem, SpoolBase, file_info_with_size, reported_size, sanitize_volume_label};
 
     #[test]
     fn volume_label_follows_windows_constraints() {
@@ -1003,6 +1047,50 @@ mod tests {
         assert_eq!(info.last_access_time, expected);
         assert_eq!(info.last_write_time, expected);
         assert_eq!(info.change_time, expected);
+    }
+
+    #[test]
+    fn untouched_cached_handle_reports_remote_size_without_a_base() {
+        // The core of lazy base loading: opening for write must not make the
+        // file look empty, or Windows would truncate it before the first
+        // write arrives.
+        assert_eq!(
+            reported_size(SpoolBase::Missing, false, true, Some(0), false, Some(4096)),
+            4096
+        );
+        assert_eq!(
+            reported_size(SpoolBase::Missing, false, false, Some(0), false, Some(4096)),
+            4096
+        );
+    }
+
+    #[test]
+    fn filled_or_complete_handle_reports_its_buffer_size() {
+        assert_eq!(
+            reported_size(SpoolBase::Remote, true, true, Some(12), false, Some(4096)),
+            12
+        );
+        assert_eq!(
+            reported_size(SpoolBase::Complete, true, false, Some(0), false, Some(4096)),
+            0
+        );
+        // An adopted edit is dirty but cached; its buffer is authoritative.
+        assert_eq!(
+            reported_size(SpoolBase::Complete, true, true, Some(30), false, Some(4096)),
+            30
+        );
+    }
+
+    #[test]
+    fn direct_handle_size_falls_back_to_remote_outside_a_write() {
+        assert_eq!(
+            reported_size(SpoolBase::Missing, false, false, None, false, Some(9)),
+            9
+        );
+        assert_eq!(
+            reported_size(SpoolBase::Missing, false, false, Some(0), true, Some(9)),
+            0
+        );
     }
 
     #[test]

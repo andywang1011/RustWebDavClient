@@ -284,20 +284,23 @@ pub(crate) fn adopt_spool(dir: &Path, dav_path: &str, source: &Path) -> Option<P
     fs::rename(source, &target).ok().map(|()| target)
 }
 
-/// Download `dav_path` into a brand-new spool file.
+/// Fill an already reserved spool buffer with the remote file's bytes.
 ///
-/// A missing remote file starts empty; any other failure removes the partial
-/// file so a later open cannot mistake it for a complete copy.
-pub(crate) fn download_spool<F>(dir: &Path, dav_path: &str, fetch: F) -> Result<PathBuf, DavError>
+/// The caller keeps ownership of the reserved path, so a failed fetch leaves
+/// an empty buffer behind instead of deleting the handle's storage. A missing
+/// remote file is likewise an empty base, not an error.
+pub(crate) fn fill_spool<F>(spool: &Path, fetch: F) -> Result<(), DavError>
 where
     F: FnOnce(&Path) -> Result<(), DavError>,
 {
-    let spool = reserve_spool(dir, dav_path).map_err(|error| DavError::Io(error.to_string()))?;
-    match fetch(&spool) {
-        Ok(()) => Ok(spool),
-        Err(DavError::Http { status: 404, .. }) => Ok(spool),
+    match fetch(spool) {
+        Ok(()) => Ok(()),
+        Err(DavError::Http { status: 404, .. }) => {
+            let _ = fs::write(spool, []);
+            Ok(())
+        }
         Err(error) => {
-            let _ = fs::remove_file(&spool);
+            let _ = fs::write(spool, []);
             Err(error)
         }
     }
@@ -556,15 +559,16 @@ mod tests {
         let root = temp_root("leftover");
         let stale = reserve_spool(&root, "/a.txt").unwrap();
         fs::write(&stale, b"stale").unwrap();
+        let fresh = reserve_spool(&root, "/a.txt").unwrap();
         let calls = Cell::new(0);
-        let spool = download_spool(&root, "/a.txt", |destination| {
+        fill_spool(&fresh, |destination| {
             calls.set(calls.get() + 1);
             fs::write(destination, b"fresh").map_err(|error| DavError::Io(error.to_string()))
         })
         .unwrap();
         assert_eq!(calls.get(), 1);
-        assert_ne!(spool, stale);
-        assert_eq!(fs::read(&spool).unwrap(), b"fresh");
+        assert_ne!(fresh, stale);
+        assert_eq!(fs::read(&fresh).unwrap(), b"fresh");
         assert_eq!(fs::read(&stale).unwrap(), b"stale");
         let _ = fs::remove_dir_all(&root);
     }
@@ -572,7 +576,9 @@ mod tests {
     #[test]
     fn missing_remote_file_starts_empty() {
         let root = temp_root("404");
-        let spool = download_spool(&root, "/new.txt", |_| {
+        let spool = reserve_spool(&root, "/new.txt").unwrap();
+        fs::write(&spool, b"half").unwrap();
+        fill_spool(&spool, |_| {
             Err(DavError::Http {
                 status: 404,
                 method: "GET",
@@ -585,16 +591,15 @@ mod tests {
     }
 
     #[test]
-    fn failed_download_leaves_no_partial_file() {
+    fn failed_download_leaves_an_empty_buffer() {
         let root = temp_root("partial");
-        let reserved = Cell::new(None);
-        let result = download_spool(&root, "/broken.txt", |destination| {
-            reserved.set(Some(destination.to_path_buf()));
+        let spool = reserve_spool(&root, "/broken.txt").unwrap();
+        let result = fill_spool(&spool, |destination| {
             fs::write(destination, b"half").unwrap();
             Err(DavError::Transport("network".into()))
         });
         assert!(result.is_err());
-        assert!(!reserved.take().unwrap().exists());
+        assert_eq!(fs::read(&spool).unwrap(), b"");
         let _ = fs::remove_dir_all(&root);
     }
 
