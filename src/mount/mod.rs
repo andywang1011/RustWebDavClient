@@ -56,6 +56,114 @@ impl MountFailure {
     }
 }
 
+/// Per-profile named mutex for the mount process.
+///
+/// The spool directory and retry queue belong to one profile id, so two
+/// mount processes for the same profile must not run under different drives.
+pub mod mount_instance {
+    use super::status::sanitize_id;
+
+    /// Stable mutex identity, kept in one place for tests.
+    pub fn mutex_name(profile_id: &str) -> String {
+        format!(r"Local\RustWebDavClient-Mount-{}", sanitize_id(profile_id))
+    }
+
+    #[cfg(windows)]
+    mod os {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        pub type Handle = *mut c_void;
+
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(
+                attributes: *const c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> *mut c_void;
+            fn GetLastError() -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        pub fn acquire(name: &str) -> Option<Handle> {
+            let wide: Vec<u16> = std::ffi::OsStr::new(name)
+                .encode_wide()
+                .chain(Some(0))
+                .collect();
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 1, wide.as_ptr());
+                if handle.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+                    if !handle.is_null() {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                }
+                Some(handle)
+            }
+        }
+
+        pub fn release(handle: Handle) {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    mod os {
+        pub type Handle = ();
+
+        pub fn acquire(_name: &str) -> Option<Handle> {
+            Some(())
+        }
+
+        pub fn release(_handle: Handle) {}
+    }
+
+    /// RAII guard held for the whole lifetime of one mount process.
+    pub struct Guard {
+        handle: os::Handle,
+    }
+
+    impl Guard {
+        pub fn acquire(profile_id: &str) -> Option<Self> {
+            let handle = os::acquire(&mutex_name(profile_id))?;
+            Some(Self { handle })
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            os::release(self.handle);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn mutex_name_is_profile_specific() {
+            assert_eq!(mutex_name("svc_a"), r"Local\RustWebDavClient-Mount-svc_a");
+            assert_ne!(mutex_name("svc_a"), mutex_name("svc_b"));
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn only_one_guard_can_be_held_per_profile() {
+            let first = Guard::acquire("svc_a").expect("first guard");
+            assert!(Guard::acquire("svc_a").is_none());
+            let other = Guard::acquire("svc_b").expect("other profile");
+            drop(first);
+            drop(other);
+            assert!(Guard::acquire("svc_a").is_some());
+        }
+    }
+}
+
 /// Create or refresh the cache directory owned by one service.
 ///
 /// The GUI calls this after saving a profile so a service has a predictable

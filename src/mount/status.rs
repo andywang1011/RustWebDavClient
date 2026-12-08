@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,11 @@ pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const STALE_AFTER_SECS: u64 = 15;
 /// Tolerance when comparing recorded vs. real process creation time.
 pub const PID_CREATE_TOLERANCE_SECS: u64 = 2;
+
+/// Serialises status-file writes inside one process. Cross-process writers
+/// still use unique temporary files and the revision field below.
+static STATUS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Signature of the pluggable process probe. The default implementation uses
 /// Win32 APIs; tests inject a fake so liveness checks stay deterministic.
@@ -60,6 +65,9 @@ pub struct MountStatus {
     pub category: Option<ErrorCategory>,
     pub heartbeat: u64,
     pub started_at: u64,
+    /// Monotonic publish counter. Older snapshots must not replace newer ones.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl MountStatus {
@@ -74,6 +82,7 @@ impl MountStatus {
             category: None,
             heartbeat: now,
             started_at: process_creation_unix(pid).unwrap_or(now),
+            revision: 0,
         }
     }
 }
@@ -93,6 +102,20 @@ fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// A collision-resistant sibling path for an atomic rename.
+fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{name}.{tag}.{nanos}.{seq}"))
 }
 
 pub fn spool_dir() -> PathBuf {
@@ -181,7 +204,14 @@ pub fn request_refresh_at(dir: &Path, id: &str) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let payload = serde_json::to_vec(&RefreshRequest { ts: now_millis() })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    fs::write(refresh_path_at(dir, id), payload)
+    let target = refresh_path_at(dir, id);
+    let tmp = unique_sibling(&target, "write");
+    fs::write(&tmp, &payload)?;
+    if let Err(error) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn request_refresh(id: &str) -> io::Result<()> {
@@ -197,11 +227,14 @@ pub fn request_refresh(id: &str) -> io::Result<()> {
 /// share a millisecond, and both of them asked for a refresh.
 pub fn take_refresh_at(dir: &Path, id: &str, since: u64) -> Option<u64> {
     let path = refresh_path_at(dir, id);
-    let Ok(text) = fs::read_to_string(&path) else {
+    let claim = unique_sibling(&path, "claim");
+    if fs::rename(&path, &claim).is_err() {
         return None;
-    };
-    let parsed = serde_json::from_str::<RefreshRequest>(&text).ok();
-    let _ = fs::remove_file(&path);
+    }
+    let parsed = fs::read_to_string(&claim)
+        .ok()
+        .and_then(|text| serde_json::from_str::<RefreshRequest>(&text).ok());
+    let _ = fs::remove_file(&claim);
     parsed.map(|request| request.ts).filter(|ts| *ts >= since)
 }
 
@@ -282,12 +315,24 @@ fn status_path_at(dir: &Path, id: &str) -> PathBuf {
 /// Atomically write a status file under `dir`.
 pub fn write_status_at(dir: &Path, status: &MountStatus) -> io::Result<()> {
     fs::create_dir_all(dir)?;
+    let _write_guard = STATUS_WRITE_LOCK.lock().unwrap();
+    if let Some(current) = read_status_at(dir, &status.profile_id)
+        && current.revision > status.revision
+        && current.pid == status.pid
+        && current.started_at == status.started_at
+    {
+        return Ok(());
+    }
     let text = serde_json::to_vec_pretty(status)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let target = status_path_at(dir, &status.profile_id);
-    let tmp = dir.join(format!("{}.json.tmp", sanitize_id(&status.profile_id)));
+    let tmp = unique_sibling(&target, "tmp");
     fs::write(&tmp, &text)?;
-    fs::rename(&tmp, &target)
+    if let Err(error) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn write_status(status: &MountStatus) -> io::Result<()> {
@@ -414,6 +459,16 @@ pub struct Heartbeat {
 
 #[allow(dead_code)]
 impl Heartbeat {
+    /// Mutate and publish one snapshot while holding the state lock. The
+    /// monotonic revision prevents a delayed writer from replacing it later.
+    fn publish(state: &Mutex<MountStatus>, mutate: impl FnOnce(&mut MountStatus)) {
+        let mut guard = state.lock().unwrap();
+        mutate(&mut guard);
+        guard.revision = guard.revision.wrapping_add(1);
+        let snapshot = guard.clone();
+        let _ = write_status(&snapshot);
+    }
+
     pub fn start(status: MountStatus) -> io::Result<Self> {
         write_status(&status)?;
         let state = Arc::new(Mutex::new(status));
@@ -429,12 +484,9 @@ impl Heartbeat {
                 if flag.load(Ordering::Relaxed) {
                     break;
                 }
-                let snapshot = {
-                    let mut guard = shared.lock().unwrap();
+                Self::publish(&shared, |guard| {
                     guard.heartbeat = now_secs();
-                    guard.clone()
-                };
-                let _ = write_status(&snapshot);
+                });
             }
         });
         Ok(Self {
@@ -445,29 +497,23 @@ impl Heartbeat {
     }
 
     pub fn set_state(&self, state: MountState, error: Option<String>) {
-        let snapshot = {
-            let mut guard = self.state.lock().unwrap();
+        Self::publish(&self.state, |guard| {
             guard.state = state;
             guard.error = error;
             guard.heartbeat = now_secs();
-            guard.clone()
-        };
-        let _ = write_status(&snapshot);
+        });
     }
 
     /// Publish a failure together with its structured category. Keeping the
     /// category out of the message text means i18n can never break the
     /// "never retry a 401/403" rule.
     pub fn set_failed(&self, error: String, category: ErrorCategory) {
-        let snapshot = {
-            let mut guard = self.state.lock().unwrap();
+        Self::publish(&self.state, |guard| {
             guard.state = MountState::Failed;
             guard.error = Some(error);
             guard.category = Some(category);
             guard.heartbeat = now_secs();
-            guard.clone()
-        };
-        let _ = write_status(&snapshot);
+        });
     }
 
     pub fn status(&self) -> MountStatus {
@@ -613,7 +659,50 @@ mod tests {
             category: None,
             heartbeat,
             started_at,
+            revision: 0,
         }
+    }
+
+    #[test]
+    fn an_older_revision_does_not_replace_a_newer_status() {
+        let dir = temp_dir();
+        let mut newer = status("svc_a", 1_700_000_000, 1_699_999_990);
+        newer.revision = 4;
+        newer.state = MountState::Failed;
+        newer.error = Some("new".into());
+        write_status_at(&dir, &newer).expect("newer write");
+
+        let mut older = status("svc_a", 1_700_000_000, 1_699_999_990);
+        older.revision = 2;
+        older.state = MountState::Mounted;
+        older.error = None;
+        write_status_at(&dir, &older).expect("older write");
+
+        let loaded = read_status_at(&dir, "svc_a").expect("read");
+        assert_eq!(loaded.revision, 4);
+        assert_eq!(loaded.state, MountState::Failed);
+        assert_eq!(loaded.error.as_deref(), Some("new"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_status_writes_keep_the_largest_revision() {
+        let dir = temp_dir();
+        let mut handles = Vec::new();
+        for revision in 1..=8u64 {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut record = status("svc_a", 1_700_000_000, 1_699_999_990);
+                record.revision = revision;
+                write_status_at(&dir, &record).expect("write");
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let loaded = read_status_at(&dir, "svc_a").expect("read");
+        assert_eq!(loaded.revision, 8);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -803,6 +892,81 @@ mod tests {
         request_refresh_at(&refresh, "svc_a").expect("second request");
         assert!(take_refresh_at(&refresh, "svc_a", u64::MAX).is_none());
         assert!(!refresh_path_at(&refresh, "svc_a").exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn concurrent_refresh_writes_are_never_observed_as_partial_json() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = temp_dir();
+        let refresh = dir.join("refresh");
+        std::fs::create_dir_all(&refresh).expect("create refresh dir");
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let refresh = refresh.clone();
+            writers.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    request_refresh_at(&refresh, "svc_a").expect("write marker");
+                }
+            }));
+        }
+
+        // The published path must always hold a complete JSON document: the
+        // writer renames a finished temp file into place instead of writing
+        // directly to the path the reader opens.
+        let published = refresh_path_at(&refresh, "svc_a");
+        let observer_done = Arc::clone(&done);
+        let observer = std::thread::spawn(move || {
+            let mut observed = 0usize;
+            while !observer_done.load(Ordering::Relaxed) {
+                if let Ok(text) = std::fs::read_to_string(&published) {
+                    let parsed: Result<super::RefreshRequest, _> = serde_json::from_str(&text);
+                    assert!(parsed.is_ok(), "partial JSON observed: {text}");
+                    observed += 1;
+                }
+            }
+            observed
+        });
+
+        // A consuming reader must accept complete markers without panicking.
+        let taker_refresh = refresh.clone();
+        let taker_done = Arc::clone(&done);
+        let taker = std::thread::spawn(move || {
+            let mut accepted = 0usize;
+            while !taker_done.load(Ordering::Relaxed) {
+                if take_refresh_at(&taker_refresh, "svc_a", 1).is_some() {
+                    accepted += 1;
+                }
+            }
+            accepted
+        });
+
+        for writer in writers {
+            writer.join().expect("writer");
+        }
+        done.store(true, Ordering::Relaxed);
+        let observed = observer.join().expect("observer");
+        let accepted = taker.join().expect("taker");
+
+        assert!(observed > 0, "the observer must see published markers");
+        assert!(accepted > 0, "the taker must accept complete markers");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&refresh)
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.contains(".write.") || name.contains(".claim.")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no partial temp or claim files may remain"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

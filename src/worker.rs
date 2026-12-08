@@ -133,8 +133,8 @@ impl Worker {
         }
     }
 
-    pub fn submit(&mut self, job: Job) {
-        let _ = self.jobs.send(job);
+    pub fn submit(&mut self, job: Job) -> Result<(), ()> {
+        self.jobs.send(job).map_err(|_| ())
     }
 
     pub fn drain(&self) -> Vec<Event> {
@@ -240,5 +240,25 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
         Job::InstallWinFsp => Some(Event::WinFspInstalled {
             result: winfsp_install::install(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_reports_a_closed_worker_channel() {
+        let (jobs, receiver) = channel::<Job>();
+        let (_events, event_receiver) = channel::<Event>();
+        drop(receiver);
+        let worker = Worker {
+            jobs,
+            events: event_receiver,
+            next_id: 0,
+        };
+
+        let mut worker = worker;
+        assert!(worker.submit(Job::InstallWinFsp).is_err());
     }
 }

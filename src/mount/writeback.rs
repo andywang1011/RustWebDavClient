@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -128,6 +130,75 @@ struct PendingWrite {
     stamp: Option<FileStamp>,
 }
 
+/// Whether a caller may treat the requested bytes as already remote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadStatus {
+    Uploaded,
+    Superseded,
+}
+
+/// Per-spool upload ownership.
+///
+/// `generation` invalidates an in-flight PUT when a newer write supersedes it.
+/// `stamp` records the bytes that were handed to PUT, and `uploaded` records
+/// whether those exact bytes completed successfully.
+#[derive(Clone, Debug, Default)]
+struct UploadSlot {
+    path: String,
+    generation: u64,
+    stamp: Option<FileStamp>,
+    in_flight: bool,
+    uploaded: bool,
+}
+
+enum UploadOutcome {
+    /// PUT succeeded for these exact bytes. The stamp is carried back so the
+    /// caller can mark the slot uploaded without re-reading the spool, which
+    /// `retain=false` has already deleted.
+    Uploaded(FileStamp),
+    Superseded,
+    Failed(DavError),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct UploadGateState {
+    entered: bool,
+    release: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct UploadGate {
+    pub(crate) state: Mutex<UploadGateState>,
+    pub(crate) cv: Condvar,
+}
+
+#[cfg(test)]
+impl UploadGate {
+    pub(crate) fn wait_for_upload(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.entered = true;
+        self.cv.notify_all();
+        while !state.release {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn wait_until_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        while !state.entered {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.release = true;
+        self.cv.notify_all();
+    }
+}
+
 #[derive(Serialize)]
 struct LogEntry<'a> {
     time_unix: u64,
@@ -157,12 +228,18 @@ pub struct WritebackManager {
     pending_path: PathBuf,
     cache: ItemCache,
     pending: Mutex<Vec<PendingWrite>>,
-    submitting: Mutex<HashSet<String>>,
+    slots: Mutex<HashMap<String, UploadSlot>>,
+    upload_done: Condvar,
     notified: Mutex<HashMap<String, Instant>>,
     /// `Some` once the mount process opts into honouring refresh requests.
     refresh: Option<RefreshWatch>,
     /// Test hook: force PUT failures for a window after mount. `None` in normal use.
     fail_until: Option<Instant>,
+    #[cfg(test)]
+    upload_gate: Option<Arc<UploadGate>>,
+    /// Test hook: counts submits that found an in-flight upload and waited.
+    #[cfg(test)]
+    pub(crate) submit_waits: AtomicUsize,
 }
 
 impl WritebackManager {
@@ -186,10 +263,15 @@ impl WritebackManager {
             spool_dir,
             cache,
             pending: Mutex::new(pending),
-            submitting: Mutex::new(HashSet::new()),
+            slots: Mutex::new(HashMap::new()),
+            upload_done: Condvar::new(),
             notified: Mutex::new(HashMap::new()),
             refresh: None,
             fail_until,
+            #[cfg(test)]
+            upload_gate: None,
+            #[cfg(test)]
+            submit_waits: AtomicUsize::new(0),
         };
         // Reclaim leftovers from a previous process that no queue references.
         // A referenced file is never touched, so a pending upload survives.
@@ -219,6 +301,19 @@ impl WritebackManager {
             seen: Mutex::new(0),
         });
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_upload_gate(mut self, gate: Arc<UploadGate>) -> Self {
+        self.upload_gate = Some(gate);
+        self
+    }
+
+    /// Supersede matching slots without deleting their spool files. Only used
+    /// by the `flush` race test to invalidate a paused PUT.
+    #[cfg(test)]
+    pub(crate) fn supersede_for_test(&self, path: &str) {
+        self.invalidate_slots(|_, slot| slot.path == path, false);
     }
 
     /// Drop every cached listing when the GUI asked for it.
@@ -260,27 +355,163 @@ impl WritebackManager {
             .expect("spawn writeback retry thread");
     }
 
-    /// Attempt an immediate PUT. On failure the spool is retained and queued.
-    /// `retain` keeps a successfully uploaded spool on disk because an open
-    /// handle still owns it; `cleanup` passes `false` to release it.
-    /// Returns the original `DavError` so callers can map it to NTSTATUS or
-    /// show it to the user.
-    pub fn submit(&self, path: &str, spool: &Path, retain: bool) -> Result<(), DavError> {
-        let Some(spool_file) = spool
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned)
-        else {
+    /// Invalidate matching upload slots and optionally wait for them to leave
+    /// their in-flight state. The returned names include slots that had no
+    /// pending entry, so cancellation can also retire orphaned in-flight PUTs.
+    fn invalidate_slots(
+        &self,
+        matches: impl Fn(&String, &UploadSlot) -> bool + Copy,
+        wait: bool,
+    ) -> Vec<String> {
+        let mut slots = self.slots.lock().unwrap();
+        let bumped: Vec<(String, u64)> = slots
+            .iter_mut()
+            .filter_map(|(file, slot)| {
+                if matches(file, slot) {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    slot.stamp = None;
+                    slot.uploaded = false;
+                    Some((file.clone(), slot.generation))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if wait {
+            loop {
+                let active = bumped.iter().any(|(file, generation)| {
+                    slots
+                        .get(file)
+                        .is_some_and(|slot| slot.in_flight && slot.generation == *generation)
+                });
+                if !active {
+                    break;
+                }
+                slots = self.upload_done.wait(slots).unwrap();
+            }
+        }
+        drop(slots);
+        self.upload_done.notify_all();
+        bumped.into_iter().map(|(file, _)| file).collect()
+    }
+
+    fn generation_is_current(&self, spool_file: &str, generation: u64) -> bool {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(spool_file)
+            .is_some_and(|slot| slot.generation == generation)
+    }
+
+    /// Queue the changed bytes after a PUT that raced with a newer write.
+    fn queue_changed(&self, path: &str, spool_file: &str, stamp: Option<FileStamp>) {
+        let Some(stamp) = stamp else {
+            return;
+        };
+        let now = unix_now();
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(entry) = pending
+            .iter_mut()
+            .find(|entry| entry.spool_file == spool_file)
+        {
+            entry.path = path.to_owned();
+            entry.stamp = Some(stamp);
+            entry.attempts = 0;
+            entry.next_attempt = now;
+            entry.last_error = t!("log-retry-reset").to_string();
+        } else {
+            pending.push(PendingWrite {
+                path: path.to_owned(),
+                spool_file: spool_file.to_owned(),
+                attempts: 0,
+                next_attempt: now,
+                last_error: t!("log-retry-reset").to_string(),
+                stamp: Some(stamp),
+            });
+        }
+        save_pending(&self.pending_path, &pending);
+    }
+
+    /// Attempt an immediate PUT. The call waits for an in-flight PUT of the
+    /// same spool, then checks whether the requested bytes still match the
+    /// spool. `retain` keeps a successfully uploaded spool on disk because an
+    /// open handle still owns it; `cleanup` passes `false` to release it.
+    pub fn submit(&self, path: &str, spool: &Path, retain: bool) -> Result<UploadStatus, DavError> {
+        let Some(spool_file) = spool_name(spool) else {
             return Err(DavError::Io(t!("dav-cache-name-invalid").to_string()));
         };
-        if !self.submitting.lock().unwrap().insert(spool_file.clone()) {
-            // Another callback or the retry worker is already uploading this
-            // exact spool; do not issue a second PUT for the same bytes.
-            return Ok(());
+        loop {
+            let Some(stamp) = file_stamp(spool) else {
+                return Err(DavError::Io(t!("log-cache-lost").to_string()));
+            };
+            let generation = {
+                let mut slots = self.slots.lock().unwrap();
+                {
+                    let slot = slots.entry(spool_file.clone()).or_default();
+                    slot.path = path.to_owned();
+                    if slot.in_flight {
+                        #[cfg(test)]
+                        self.submit_waits.fetch_add(1, Ordering::Relaxed);
+                        let observed = slot.generation;
+                        loop {
+                            let active = slots.get(&spool_file).is_some_and(|waiting| {
+                                waiting.in_flight && waiting.generation == observed
+                            });
+                            if !active {
+                                break;
+                            }
+                            slots = self.upload_done.wait(slots).unwrap();
+                        }
+                        if slots
+                            .get(&spool_file)
+                            .is_some_and(|waiting| waiting.generation != observed)
+                        {
+                            return Ok(UploadStatus::Superseded);
+                        }
+                        continue;
+                    }
+                }
+                let slot = slots.get_mut(&spool_file).expect("slot reserved");
+                if slot.uploaded && slot.stamp == Some(stamp.clone()) {
+                    return Ok(UploadStatus::Uploaded);
+                }
+                slot.in_flight = true;
+                slot.stamp = Some(stamp.clone());
+                slot.uploaded = false;
+                slot.generation
+            };
+            let outcome = self.try_upload(path, spool, &spool_file, retain, generation, &stamp);
+            let result = {
+                let mut slots = self.slots.lock().unwrap();
+                let Some(slot) = slots.get_mut(&spool_file) else {
+                    self.upload_done.notify_all();
+                    return Err(DavError::Io(t!("dav-cache-name-invalid").to_string()));
+                };
+                slot.in_flight = false;
+                if slot.generation != generation {
+                    slot.uploaded = false;
+                    Ok(UploadStatus::Superseded)
+                } else {
+                    match outcome {
+                        UploadOutcome::Uploaded(uploaded_stamp) => {
+                            slot.stamp = Some(uploaded_stamp);
+                            slot.uploaded = true;
+                            Ok(UploadStatus::Uploaded)
+                        }
+                        UploadOutcome::Superseded => {
+                            slot.uploaded = false;
+                            Ok(UploadStatus::Superseded)
+                        }
+                        UploadOutcome::Failed(error) => {
+                            slot.uploaded = false;
+                            Err(error)
+                        }
+                    }
+                }
+            };
+            self.upload_done.notify_all();
+            return result;
         }
-        let result = self.try_upload(path, spool, &spool_file, retain);
-        self.submitting.lock().unwrap().remove(&spool_file);
-        result
     }
 
     /// Drop any queued retry for a file that was deleted remotely.
@@ -288,6 +519,7 @@ impl WritebackManager {
         let Some(spool_file) = spool_name(spool) else {
             return;
         };
+        let _ = self.invalidate_slots(|file, _| file == &spool_file, true);
         self.remove_pending(&spool_file);
         let _ = std::fs::remove_file(spool);
         self.log("canceled", "", 0, None);
@@ -296,6 +528,7 @@ impl WritebackManager {
     /// Drop the queue entry without touching the file. Used after a write
     /// handle adopted the pending bytes and now owns their upload.
     pub fn forget(&self, spool_file: &str) {
+        let _ = self.invalidate_slots(|file, _| file == spool_file, true);
         self.remove_pending(spool_file);
     }
 
@@ -334,7 +567,8 @@ impl WritebackManager {
     /// Cancel every queued write for `path`, including its spool files.
     /// Creating, overwriting, or re-basing a path supersedes older attempts.
     pub fn cancel_path(&self, path: &str) {
-        let files: Vec<String> = {
+        let slot_files = self.invalidate_slots(|_, slot| slot.path == path, true);
+        let queued: Vec<String> = {
             let mut pending = self.pending.lock().unwrap();
             let before = pending.len();
             let files = pending
@@ -348,6 +582,10 @@ impl WritebackManager {
             }
             files
         };
+        let mut files = slot_files;
+        files.extend(queued);
+        files.sort();
+        files.dedup();
         for file in files {
             let _ = std::fs::remove_file(self.spool_dir.join(&file));
             self.log("superseded", path, 0, None);
@@ -404,37 +642,59 @@ impl WritebackManager {
         spool: &Path,
         spool_file: &str,
         retain: bool,
-    ) -> Result<(), DavError> {
-        let before = file_stamp(spool);
+        generation: u64,
+        before: &FileStamp,
+    ) -> UploadOutcome {
+        if !self.generation_is_current(spool_file, generation) {
+            return UploadOutcome::Superseded;
+        }
         if self.fail_until.is_some_and(|until| Instant::now() < until) {
             let error = DavError::Transport(t!("log-fault-injection-triggered").to_string());
+            if !self.generation_is_current(spool_file, generation) {
+                return UploadOutcome::Superseded;
+            }
             let message = error.to_string();
-            let attempts = self.record_failure(path, spool, spool_file, before, &message);
+            let current = file_stamp(spool).unwrap_or_else(|| before.clone());
+            let attempts = self.record_failure(path, spool, spool_file, Some(current), &message);
             self.log("inject_failed", path, attempts, Some(&message));
-            return Err(error);
+            return UploadOutcome::Failed(error);
+        }
+        #[cfg(test)]
+        if let Some(gate) = &self.upload_gate {
+            gate.wait_for_upload();
         }
         match self.client.upload(path, spool, |_, _| {}) {
             Ok(()) => {
                 let after = file_stamp(spool);
-                self.remove_pending(spool_file);
-                self.invalidate_cache(path);
-                if retain {
-                    // The open handle still owns the file; its cleanup will
-                    // delete it once the handle stops writing.
-                } else if after == before {
-                    let _ = std::fs::remove_file(spool);
-                } else {
-                    // A new handle started writing while the PUT was in
-                    // flight: keep the spool for the next cleanup.
-                    self.log("uploaded_but_changed", path, 0, None);
+                if !self.generation_is_current(spool_file, generation) {
+                    return UploadOutcome::Superseded;
                 }
-                Ok(())
+                if after.as_ref() == Some(before) {
+                    self.remove_pending(spool_file);
+                    self.invalidate_cache(path);
+                    if !retain {
+                        let _ = std::fs::remove_file(spool);
+                    }
+                    UploadOutcome::Uploaded(before.clone())
+                } else {
+                    // The PUT sent the bytes we started with, but the spool
+                    // changed while it was in flight. The new bytes are queued
+                    // for another PUT; this slot must not claim they uploaded.
+                    self.queue_changed(path, spool_file, after);
+                    self.log("uploaded_but_changed", path, 0, None);
+                    UploadOutcome::Superseded
+                }
             }
             Err(error) => {
+                if !self.generation_is_current(spool_file, generation) {
+                    return UploadOutcome::Superseded;
+                }
                 let message = error.to_string();
-                let attempts = self.record_failure(path, spool, spool_file, before, &message);
+                let current = file_stamp(spool).unwrap_or_else(|| before.clone());
+                let attempts =
+                    self.record_failure(path, spool, spool_file, Some(current), &message);
                 self.log("submit_failed", path, attempts, Some(&message));
-                Err(error)
+                UploadOutcome::Failed(error)
             }
         }
     }
@@ -517,37 +777,22 @@ impl WritebackManager {
                 self.log("file_changed", &entry.path, 0, None);
                 continue;
             }
-            if !self
-                .submitting
-                .lock()
-                .unwrap()
-                .insert(entry.spool_file.clone())
-            {
-                continue;
-            }
-            // The entry may have been superseded between the snapshot and
-            // here; uploading it then would resurrect older bytes.
-            if !self
-                .pending
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|queued| queued.spool_file == entry.spool_file)
-            {
-                self.submitting.lock().unwrap().remove(&entry.spool_file);
-                continue;
-            }
-            let result = self.try_upload(&entry.path, &spool, &entry.spool_file, false);
-            self.submitting.lock().unwrap().remove(&entry.spool_file);
-            if let Err(error) = result {
-                self.log(
-                    "retry_failed",
-                    &entry.path,
-                    entry.attempts + 1,
-                    Some(&error.to_string()),
-                );
-            } else {
-                self.log("retry_succeeded", &entry.path, entry.attempts, None);
+            let result = self.submit(&entry.path, &spool, false);
+            match result {
+                Ok(UploadStatus::Uploaded) => {
+                    self.log("retry_succeeded", &entry.path, entry.attempts, None);
+                }
+                Ok(UploadStatus::Superseded) => {
+                    self.log("retry_superseded", &entry.path, entry.attempts, None);
+                }
+                Err(error) => {
+                    self.log(
+                        "retry_failed",
+                        &entry.path,
+                        entry.attempts + 1,
+                        Some(&error.to_string()),
+                    );
+                }
             }
         }
     }
@@ -882,6 +1127,199 @@ mod tests {
         cache.put("/docs", listing("b.txt"));
         manager.apply_refresh();
         assert!(cache.get("/docs").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submit_rechecks_the_stamp_after_an_in_flight_upload() {
+        let dir = temp_dir("inflight-stamp");
+        let spool = dir.join("aaaa.tmp");
+        std::fs::write(&spool, b"1234").unwrap();
+        let profile = ConnectionProfile {
+            url: "http://127.0.0.1:1/".into(),
+            ..Default::default()
+        };
+        let client = Arc::new(DavClient::connect(&profile).expect("client"));
+        let gate = Arc::new(UploadGate::default());
+        let manager = Arc::new(
+            WritebackManager::new(client, dir.clone(), ItemCache::new())
+                .expect("manager")
+                .with_upload_gate(gate.clone()),
+        );
+        let submit_manager = Arc::clone(&manager);
+        let submit_spool = spool.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = submit_manager.submit("/a.txt", &submit_spool, false);
+        });
+
+        gate.wait_until_entered();
+        std::fs::write(&spool, b"12345678").unwrap();
+        gate.release();
+        handle.join().unwrap();
+
+        let pending = manager.pending.lock().unwrap();
+        let entry = pending
+            .iter()
+            .find(|entry| entry.spool_file == "aaaa.tmp")
+            .expect("failed upload must stay queued");
+        assert_eq!(entry.stamp.as_ref().map(|stamp| stamp.size), Some(8));
+        drop(pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_path_supersedes_an_in_flight_upload() {
+        let dir = temp_dir("cancel-inflight");
+        let spool = dir.join("aaaa.tmp");
+        std::fs::write(&spool, b"1234").unwrap();
+        let profile = ConnectionProfile {
+            url: "http://127.0.0.1:1/".into(),
+            ..Default::default()
+        };
+        let client = Arc::new(DavClient::connect(&profile).expect("client"));
+        let gate = Arc::new(UploadGate::default());
+        let manager = Arc::new(
+            WritebackManager::new(client, dir.clone(), ItemCache::new())
+                .expect("manager")
+                .with_upload_gate(gate.clone()),
+        );
+
+        let submit_manager = Arc::clone(&manager);
+        let submit_spool = spool.clone();
+        let uploader =
+            std::thread::spawn(move || submit_manager.submit("/a.txt", &submit_spool, false));
+
+        gate.wait_until_entered();
+
+        let cancel_manager = Arc::clone(&manager);
+        let canceller = std::thread::spawn(move || cancel_manager.cancel_path("/a.txt"));
+
+        // Wait until cancel_path has bumped the generation, then unblock the PUT.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let bumped = manager
+                .slots
+                .lock()
+                .unwrap()
+                .values()
+                .any(|slot| slot.generation > 0);
+            if bumped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gate.release();
+
+        let status = uploader.join().unwrap().expect("submit");
+        canceller.join().unwrap();
+
+        assert_eq!(status, UploadStatus::Superseded);
+        assert!(!spool.exists(), "superseded spool must be deleted");
+        assert!(manager.pending_for_path("/a.txt").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_upload_without_retain_reports_uploaded_after_spool_removal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                .expect("respond");
+        });
+
+        let dir = temp_dir("uploaded-no-retain");
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/"),
+            ..Default::default()
+        };
+        let client = Arc::new(DavClient::connect(&profile).expect("client"));
+        let wb =
+            WritebackManager::new(client, dir.to_path_buf(), ItemCache::new()).expect("manager");
+
+        let spool = dir.join("aaaa.tmp");
+        std::fs::write(&spool, b"1234").unwrap();
+        {
+            let mut pending = wb.pending.lock().unwrap();
+            pending.push(entry("/a.txt", "aaaa.tmp"));
+            save_pending(&wb.pending_path, &pending);
+        }
+
+        let status = wb.submit("/a.txt", &spool, false).expect("submit result");
+        assert_eq!(
+            status,
+            UploadStatus::Uploaded,
+            "a successful PUT must report Uploaded even though retain=false removed the spool"
+        );
+        assert!(!spool.exists(), "retain=false must remove the spool");
+        assert!(wb.pending_for_path("/a.txt").is_none());
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidating_a_slot_bumps_generation_and_waits_for_the_old_upload() {
+        let dir = temp_dir("generation");
+        let manager = Arc::new(manager(&dir));
+        {
+            let mut slots = manager.slots.lock().unwrap();
+            slots.insert(
+                "aaaa.tmp".into(),
+                UploadSlot {
+                    path: "/a.txt".into(),
+                    generation: 7,
+                    stamp: Some(FileStamp {
+                        size: 4,
+                        modified_ns: 1,
+                    }),
+                    in_flight: true,
+                    uploaded: false,
+                },
+            );
+        }
+        let clearer = {
+            let manager = Arc::clone(&manager);
+            std::thread::spawn(move || {
+                let mut slots = manager.slots.lock().unwrap();
+                while slots
+                    .get("aaaa.tmp")
+                    .is_some_and(|slot| slot.generation == 7)
+                {
+                    slots = manager.upload_done.wait(slots).unwrap();
+                }
+                if let Some(slot) = slots.get_mut("aaaa.tmp") {
+                    slot.in_flight = false;
+                }
+                drop(slots);
+                manager.upload_done.notify_all();
+            })
+        };
+
+        let files = manager.invalidate_slots(|_, slot| slot.path == "/a.txt", true);
+        clearer.join().unwrap();
+
+        assert_eq!(files, ["aaaa.tmp".to_owned()]);
+        let slots = manager.slots.lock().unwrap();
+        let slot = slots.get("aaaa.tmp").expect("slot retained");
+        assert_eq!(slot.generation, 8);
+        assert!(slot.stamp.is_none());
+        assert!(!slot.in_flight);
+        drop(slots);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

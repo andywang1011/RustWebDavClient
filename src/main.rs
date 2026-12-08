@@ -103,6 +103,13 @@ fn main() {
             );
             std::process::exit(1);
         }
+        let Some(_mount_guard) = mount::mount_instance::Guard::acquire(&profile_id) else {
+            diag::show_error(
+                &mount_error_title(ErrorCategory::Other),
+                &t!("cli-mount-already-running").to_string(),
+            );
+            std::process::exit(1);
+        };
         if let Err(failure) = mount::run_mount(&profile_id, &profile, &request.drive) {
             let title = mount_error_title(failure.category);
             diag::show_error(

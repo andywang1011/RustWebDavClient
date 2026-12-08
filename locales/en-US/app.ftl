@@ -249,6 +249,7 @@ cli-no-profile = No saved connections; save one in the GUI first.
 cli-winfsp-missing = WinFsp not detected; install it before mounting a network drive.
 title-mount-failed = Mount failed
 cli-mount-failed = Mount failed: { $error }
+cli-mount-already-running = This service is already mounted; unmount it before starting another mount.
 cli-gui-start-failed = Failed to start the UI: { $error }
 
 # ---- WebDAV error prefixes ----------------------------------------------

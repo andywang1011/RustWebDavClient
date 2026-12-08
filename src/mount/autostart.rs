@@ -991,6 +991,7 @@ mod tests {
             category: None,
             heartbeat,
             started_at: 900,
+            revision: 0,
         }
     }
 

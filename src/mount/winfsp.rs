@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{
 use crate::mount::MountFailure;
 use crate::mount::spool::{self, hash_path};
 use crate::mount::status;
-use crate::mount::writeback::{ItemCache, WritebackManager};
+use crate::mount::writeback::{ItemCache, UploadStatus, WritebackManager};
 use crate::webdav::{
     CacheMode, ConnectionProfile, DavClient, DavError, DavItem, file_name, normalize, parent,
     parse_filetime,
@@ -393,7 +393,7 @@ impl DavFs {
         path: &str,
         spool: &Path,
         retain: bool,
-    ) -> std::result::Result<(), DavError> {
+    ) -> std::result::Result<UploadStatus, DavError> {
         self.writebacks.submit(path, spool, retain)
     }
 
@@ -517,15 +517,16 @@ impl FileSystemContext for DavFs {
         // fallback so "open -> write -> close" works like a normal file.
         // On failure the spool is deliberately kept by the retry manager.
         if delete {
-            let _ = self.client.delete(&path);
-            self.invalidate(&path);
+            self.writebacks.cancel_path(&path);
             if let Some(spool) = &spool {
                 self.writebacks.cancel(spool);
             }
+            let _ = self.client.delete(&path);
+            self.invalidate(&path);
         } else if dirty && let Some(spool) = &spool {
             if self.mode.keeps_write_cache() {
                 match self.commit_spool(&path, spool, false) {
-                    Ok(()) => self.invalidate(&path),
+                    Ok(_) => self.invalidate(&path),
                     Err(error) => self.writebacks.notify_failure(&path, &error),
                 }
             } else {
@@ -566,8 +567,12 @@ impl FileSystemContext for DavFs {
             if self.mode.keeps_write_cache() {
                 // The NTSTATUS returned here is the application-visible error
                 // report; the retry manager also logs and queues the failure.
-                self.commit_spool(&path, &spool, true)
+                let status = self
+                    .commit_spool(&path, &spool, true)
                     .map_err(map_dav_error)?;
+                if status == UploadStatus::Superseded {
+                    return Ok(());
+                }
             } else {
                 // Direct mode: there is no queue, so the error goes straight
                 // back to the application. The buffer stays until the handle
@@ -1008,7 +1013,36 @@ pub fn mount(
 
 #[cfg(test)]
 mod tests {
-    use super::{DavItem, SpoolBase, file_info_with_size, reported_size, sanitize_volume_label};
+    use super::{
+        CacheMode, DavFs, DavItem, FileInfo, FileSystemContext, Handle, HandleState, ItemCache,
+        SpoolBase, WritebackManager, file_info_with_size, reported_size, sanitize_volume_label,
+    };
+    use crate::mount::writeback::UploadGate;
+    use crate::webdav::{ConnectionProfile, DavClient};
+    use std::sync::{Arc, Mutex, RwLock};
+
+    fn test_fs(dir: &std::path::Path, gate: Arc<UploadGate>) -> (DavFs, Arc<WritebackManager>) {
+        let profile = ConnectionProfile {
+            url: "http://127.0.0.1:1/".into(),
+            ..Default::default()
+        };
+        let client = Arc::new(DavClient::connect(&profile).expect("client"));
+        let writebacks = Arc::new(
+            WritebackManager::new(client.clone(), dir.to_path_buf(), ItemCache::new())
+                .expect("manager")
+                .with_upload_gate(gate),
+        );
+        let fs = DavFs::new(
+            client,
+            dir.to_path_buf(),
+            dir.to_path_buf(),
+            CacheMode::Writes,
+            ItemCache::new(),
+            Arc::clone(&writebacks),
+            "TEST".into(),
+        );
+        (fs, writebacks)
+    }
 
     #[test]
     fn volume_label_follows_windows_constraints() {
@@ -1091,6 +1125,79 @@ mod tests {
             reported_size(SpoolBase::Missing, false, false, Some(0), true, Some(9)),
             0
         );
+    }
+
+    #[test]
+    fn flush_does_not_clear_dirty_while_an_upload_is_superseded() {
+        let dir = std::env::temp_dir().join(format!(
+            "webdav-flush-inflight-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("aaaa.tmp");
+        std::fs::write(&spool, b"1234").unwrap();
+
+        let gate = Arc::new(UploadGate::default());
+        let (fs, writebacks) = test_fs(&dir, gate.clone());
+        let handle = Arc::new(Handle {
+            path: RwLock::new("/a.txt".into()),
+            is_dir: false,
+            dir_buffer: None,
+            state: Mutex::new(HandleState {
+                spool: Some(spool.clone()),
+                dirty: true,
+                base: SpoolBase::Complete,
+                delete_on_close: false,
+            }),
+        });
+
+        // First PUT is paused inside the gate, holding the in-flight slot.
+        let uploader = {
+            let writebacks = Arc::clone(&writebacks);
+            let spool = spool.clone();
+            std::thread::spawn(move || writebacks.submit("/a.txt", &spool, true))
+        };
+        gate.wait_until_entered();
+
+        // flush runs concurrently and blocks in submit on that same slot.
+        let flusher = {
+            let fs = Arc::new(fs);
+            let handle = Arc::clone(&handle);
+            std::thread::spawn(move || {
+                let mut info = FileInfo::default();
+                fs.flush(Some(&handle), &mut info)
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while writebacks
+            .submit_waits
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            writebacks
+                .submit_waits
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0,
+            "flush must reach the in-flight wait point"
+        );
+
+        // Supersede while both are in flight, then let the old PUT finish.
+        writebacks.supersede_for_test("/a.txt");
+        gate.release();
+        let _ = uploader.join().unwrap();
+        let _ = flusher.join().unwrap();
+
+        assert!(
+            handle.state.lock().unwrap().dirty,
+            "flush must keep dirty set when its PUT was superseded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

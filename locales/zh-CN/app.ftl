@@ -249,6 +249,7 @@ cli-no-profile = 没有已保存的连接，请先在图形界面中保存一个
 cli-winfsp-missing = 未检测到 WinFsp 安装，请先安装后再挂载网络磁盘。
 title-mount-failed = 挂载失败
 cli-mount-failed = 挂载失败：{ $error }
+cli-mount-already-running = 该服务的挂载进程已在运行，请先卸载现有挂载。
 cli-gui-start-failed = 界面启动失败：{ $error }
 
 # ---- WebDAV 错误前缀 ----------------------------------------------------

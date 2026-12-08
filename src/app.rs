@@ -984,6 +984,11 @@ impl ClientApp {
         }
     }
 
+    fn report_worker_submit_failure(&mut self) {
+        self.busy = None;
+        self.status = t!("status-ui-not-ready").to_string();
+    }
+
     /// Start the guided install on the worker thread so the GUI stays alive
     /// while the MSI is downloaded and applied.
     fn start_winfsp_install(&mut self) {
@@ -994,7 +999,12 @@ impl ClientApp {
         self.winfsp_installing = true;
         self.status = t!("status-winfsp-installing").to_string();
         match self.worker.as_mut() {
-            Some(worker) => worker.submit(Job::InstallWinFsp),
+            Some(worker) => {
+                if worker.submit(Job::InstallWinFsp).is_err() {
+                    self.winfsp_installing = false;
+                    self.report_worker_submit_failure();
+                }
+            }
             None => {
                 self.winfsp_installing = false;
                 self.status = t!("status-ui-not-ready").to_string();
@@ -1206,8 +1216,10 @@ impl ClientApp {
         let requests = probe_targets(&self.config, &self.probing);
         for (id, profile) in requests {
             self.probing.insert(id.clone());
-            if let Some(worker) = &mut self.worker {
-                worker.submit(Job::Probe { id, profile });
+            if let Some(worker) = &mut self.worker
+                && worker.submit(Job::Probe { id, profile }).is_err()
+            {
+                self.report_worker_submit_failure();
             }
         }
     }
@@ -1222,8 +1234,10 @@ impl ClientApp {
         self.persist_form();
         self.busy = Some(t!("status-connecting").to_string());
         self.status = t!("status-connecting").to_string();
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::Connect(self.form.clone()));
+        if let Some(worker) = &mut self.worker
+            && worker.submit(Job::Connect(self.form.clone())).is_err()
+        {
+            self.report_worker_submit_failure();
         }
     }
 
@@ -1232,11 +1246,15 @@ impl ClientApp {
             return;
         };
         self.busy = Some(t!("status-loading").to_string());
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::List {
-                client,
-                path: self.path.clone(),
-            });
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::List {
+                    client,
+                    path: self.path.clone(),
+                })
+                .is_err()
+        {
+            self.report_worker_submit_failure();
         }
     }
 
@@ -1300,13 +1318,17 @@ impl ClientApp {
         let id = self.worker.as_mut().map(|w| w.next_id()).unwrap_or(0);
         self.busy = Some(t!("status-downloading", name = &item.name).to_string());
         self.progress = Some((0, 0));
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::Download {
-                id,
-                client,
-                remote: item.path.clone(),
-                local,
-            });
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::Download {
+                    id,
+                    client,
+                    remote: item.path.clone(),
+                    local,
+                })
+                .is_err()
+        {
+            self.report_worker_submit_failure();
         }
     }
 
@@ -1326,13 +1348,17 @@ impl ClientApp {
             self.upload_progress_id = id;
             self.busy = Some(t!("status-uploading", name = &name).to_string());
             self.progress = Some((0, 0));
-            if let Some(worker) = &mut self.worker {
-                worker.submit(Job::Upload {
-                    id,
-                    client: client.clone(),
-                    remote: join(&self.path, &name),
-                    local: path,
-                });
+            if let Some(worker) = &mut self.worker
+                && worker
+                    .submit(Job::Upload {
+                        id,
+                        client: client.clone(),
+                        remote: join(&self.path, &name),
+                        local: path,
+                    })
+                    .is_err()
+            {
+                self.report_worker_submit_failure();
             }
         }
     }
@@ -1347,11 +1373,15 @@ impl ClientApp {
             return;
         };
         self.busy = Some(t!("status-creating-folder").to_string());
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::Mkdir {
-                client,
-                path: join(&self.path, &name),
-            });
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::Mkdir {
+                    client,
+                    path: join(&self.path, &name),
+                })
+                .is_err()
+        {
+            self.report_worker_submit_failure();
         }
         self.new_folder_name.clear();
         self.dialog = Dialog::None;
@@ -1377,12 +1407,16 @@ impl ClientApp {
             return;
         };
         self.busy = Some(t!("status-renaming").to_string());
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::Rename {
-                client,
-                from: item.path.clone(),
-                to,
-            });
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::Rename {
+                    client,
+                    from: item.path.clone(),
+                    to,
+                })
+                .is_err()
+        {
+            self.report_worker_submit_failure();
         }
         self.dialog = Dialog::None;
     }
@@ -1398,11 +1432,15 @@ impl ClientApp {
             return;
         };
         self.busy = Some(t!("status-deleting").to_string());
-        if let Some(worker) = &mut self.worker {
-            worker.submit(Job::Delete {
-                client,
-                path: item.path.clone(),
-            });
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::Delete {
+                    client,
+                    path: item.path.clone(),
+                })
+                .is_err()
+        {
+            self.report_worker_submit_failure();
         }
     }
 
@@ -3195,6 +3233,7 @@ mod tests {
             category: None,
             heartbeat: 1_000,
             started_at: 999,
+            revision: 0,
         }
     }
 
