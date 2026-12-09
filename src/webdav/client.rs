@@ -58,13 +58,10 @@ impl DavClient {
         base.set_query(None);
         base.set_fragment(None);
 
-        let mut builder = Client::builder()
+        let builder = Client::builder()
             .timeout(timeout)
             .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::limited(5));
-        if profile.accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
 
         Ok(Self {
             base,
