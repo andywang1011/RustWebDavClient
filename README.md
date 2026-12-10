@@ -91,7 +91,7 @@ cargo build --release
 - 运行器固定为 `windows-2022`（自带 VS 2022、Windows SDK 与 LLVM/libclang）。
 - 流程：格式检查 → clippy → 测试 → Release 构建 → 上传 artifact；`v*` 标签额外打包 zip 并发布 GitHub Release。
 - `build.rs` 会从 PATH 或常见的 VS/SDK 安装目录定位 `rc.exe` 与 `cvtres.exe`，本地 Build Tools 与 CI 上的 Enterprise 均可嵌入图标。
-- 下载的 artifact 解压后含 `RustWebDavClient.exe` 与 `winfsp-x64.dll`，须放在同一目录。
+- 下载的 artifact 解压后只含 `RustWebDavClient.exe`；程序首次挂载时会从内嵌资源释放 `winfsp-x64.dll` 到可执行文件所在目录。
 
 ### 版本号来源
 

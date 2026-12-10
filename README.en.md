@@ -91,7 +91,7 @@ The script sets the MSVC `PATH`, `INCLUDE`, and `LIB` automatically, so switchin
 - The runner is fixed to `windows-2022`, which already includes Visual Studio 2022, the Windows SDK, and LLVM/libclang.
 - The workflow runs format checking, clippy, tests, Release build, and artifact upload; a `v*` tag additionally creates a zip package and publishes a GitHub Release.
 - `build.rs` locates `rc.exe` and `cvtres.exe` from `PATH` or common Visual Studio and SDK installation directories, so both local Build Tools and Enterprise installations in CI can embed the icon.
-- The downloaded artifact contains `RustWebDavClient.exe` and `winfsp-x64.dll` after extraction; these two files must be placed in the same directory.
+- The downloaded artifact contains only `RustWebDavClient.exe`; the program releases `winfsp-x64.dll` from embedded resources into the executable directory on the first mount.
 
 ### Version Source
 

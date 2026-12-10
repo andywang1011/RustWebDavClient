@@ -111,15 +111,10 @@ jobs:
       - name: Test
         run: cargo test --features winfsp
 
-      # winfsp-sys copies winfsp-x64.dll here from its bundled SDK; the exe
-      # delay-loads it, so ship it alongside the binary.
+      # The executable embeds winfsp-x64.dll and releases it at runtime, so
+      # CI does not need to stage a separate copy of the DLL.
       - name: Build release
-        shell: pwsh
-        run: |
-          $out = Join-Path $pwd 'target\release'
-          "WINFSP_DLL_OUTPUT_PATH=$out" >> $env:GITHUB_ENV
-          $env:WINFSP_DLL_OUTPUT_PATH = $out
-          cargo build --release --features winfsp
+        run: cargo build --release --features winfsp
 
       - name: Stage artifacts
         shell: pwsh
@@ -127,9 +122,6 @@ jobs:
           $stage = Join-Path $pwd 'artifact'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item 'target\release\RustWebDavClient.exe' $stage
-          if (Test-Path 'target\release\winfsp-x64.dll') {
-            Copy-Item 'target\release\winfsp-x64.dll' $stage
-          }
           Get-ChildItem $stage | Select-Object Name, Length
 
       - name: Upload artifact
