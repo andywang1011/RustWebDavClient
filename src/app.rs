@@ -4,11 +4,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{
     Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, Style, TableColumn, Ui, t,
 };
+use cpui_notify::{Notification, Notifications};
 use url::Url;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -441,6 +442,12 @@ pub struct ClientApp {
     want_upload: bool,
     download_target: Option<usize>,
     upload_progress_id: u64,
+
+    // Update notification. `notifications` is created once on the first frame
+    // because it needs the event-loop waker; `None` means creation failed and
+    // the reason has already been written to the log.
+    notifications: Option<Notifications>,
+    update_status: crate::update::UpdateStatus,
 }
 
 impl ClientApp {
@@ -514,6 +521,8 @@ impl ClientApp {
             want_upload: false,
             download_target: None,
             upload_progress_id: 0,
+            notifications: None,
+            update_status: crate::update::UpdateStatus::NotChecked,
         }
     }
 
@@ -987,6 +996,98 @@ impl ClientApp {
     fn report_worker_submit_failure(&mut self) {
         self.busy = None;
         self.status = t!("status-ui-not-ready").to_string();
+    }
+
+    /// Persist the moment of a completed check. Every outcome — success,
+    /// up-to-date, failure — counts as "checked", so About can name the last
+    /// attempt even when the network was down.
+    fn mark_update_checked(&mut self) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        self.config.update_last_check = Some(now);
+        if let Err(error) = config::save(&self.config) {
+            crate::diag::log_info(&format!("UPDATE timestamp save failed: {error}"));
+        }
+    }
+
+    /// Submit a one-shot update check. Used both on startup and by the manual
+    /// "Check for updates" action in the About dialog.
+    fn start_update_check(&mut self) {
+        let submitted = self.worker.as_mut().is_some_and(|worker| {
+            worker
+                .submit(Job::CheckUpdate {
+                    local_version: APP_VERSION.to_owned(),
+                })
+                .is_ok()
+        });
+        if submitted {
+            self.update_status = crate::update::UpdateStatus::Checking;
+        } else {
+            self.report_worker_submit_failure();
+        }
+    }
+
+    /// Post the "new version" system notification for a release. The window
+    /// is usually in front, so the notice must opt into foreground display;
+    /// otherwise Windows drops it silently.
+    fn notify_update(&self, tag: &str) {
+        let title = t!("notify-update-title").to_string();
+        let shown = crate::update::version::display(tag);
+        let body = t!("notify-update-body", version = &shown).to_string();
+        let notification = Notification::new(title).body(body).show_in_front(true);
+        if let Some(notifications) = &self.notifications
+            && let Err(error) = notifications.send("update-available", notification)
+        {
+            crate::diag::log_info(&format!("UPDATE notification failed: {error}"));
+        }
+    }
+
+    /// Remember the current release tag as ignored, so its notification stays
+    /// suppressed on later checks. An empty tag means "ignore nothing" and
+    /// restores a skipped notice to the available state.
+    fn set_ignored_update(&mut self, tag: &str) {
+        self.config.update_skipped_tag = tag.to_owned();
+        if let Err(error) = config::save(&self.config) {
+            crate::diag::log_info(&format!("UPDATE ignore save failed: {error}"));
+        }
+        // Reflect the choice immediately without waiting for another check.
+        let checked_at = Instant::now();
+        if tag.is_empty() {
+            if let Some(release) = self.skipped_release() {
+                self.notify_update(&release.tag_name);
+                self.update_status = crate::update::UpdateStatus::Available {
+                    release,
+                    checked_at,
+                };
+            }
+        } else if let Some(release) = self.available_release(tag) {
+            self.update_status = crate::update::UpdateStatus::Skipped {
+                release,
+                checked_at,
+            };
+        }
+    }
+
+    /// Return the release currently held in `Available` when its tag matches
+    /// `tag`, so an available notice can flip to ignored without a re-fetch.
+    fn available_release(&self, tag: &str) -> Option<crate::update::ReleaseInfo> {
+        match &self.update_status {
+            crate::update::UpdateStatus::Available { release, .. } if release.tag_name == tag => {
+                Some(release.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the release currently held in `Skipped`, used when the user
+    /// cancels the ignore so the notice returns to the available state.
+    fn skipped_release(&self) -> Option<crate::update::ReleaseInfo> {
+        match &self.update_status {
+            crate::update::UpdateStatus::Skipped { release, .. } => Some(release.clone()),
+            _ => None,
+        }
     }
 
     /// Start the guided install on the worker thread so the GUI stays alive
@@ -1512,6 +1613,64 @@ impl ClientApp {
                             .insert(id, ProbeOutcome::from_result(&result));
                     } else {
                         self.reachability.remove(&id);
+                    }
+                }
+                Event::UpdateChecked { result } => {
+                    self.mark_update_checked();
+                    match result {
+                        Ok(release) => match release.is_newer_than(APP_VERSION) {
+                            Ok(true) => {
+                                // An ignored tag is still shown in About, but
+                                // it never raises a notification again.
+                                let ignored = self.config.update_skipped_tag == release.tag_name;
+                                crate::diag::log_info(&format!(
+                                    "UPDATE available: {} (published {}){}",
+                                    crate::update::version::display(&release.tag_name),
+                                    release.published_at,
+                                    if ignored { " [ignored]" } else { "" }
+                                ));
+                                if !ignored {
+                                    self.notify_update(&release.tag_name);
+                                }
+                                let checked_at = Instant::now();
+                                let status = if ignored {
+                                    crate::update::UpdateStatus::Skipped {
+                                        release,
+                                        checked_at,
+                                    }
+                                } else {
+                                    crate::update::UpdateStatus::Available {
+                                        release,
+                                        checked_at,
+                                    }
+                                };
+                                self.update_status = status;
+                            }
+                            Ok(false) => {
+                                crate::diag::log_info(&format!(
+                                    "UPDATE up to date: local {APP_VERSION}, latest {}",
+                                    crate::update::version::display(&release.tag_name)
+                                ));
+                                self.update_status = crate::update::UpdateStatus::UpToDate {
+                                    latest_tag: release.tag_name,
+                                    checked_at: Instant::now(),
+                                };
+                            }
+                            Err(error) => {
+                                crate::diag::log_info(&format!("UPDATE invalid version: {error}"));
+                                self.update_status = crate::update::UpdateStatus::Failed {
+                                    checked_at: Instant::now(),
+                                };
+                            }
+                        },
+                        Err(error) => {
+                            // Network failures, rate limits and HTTP errors are
+                            // silent by design: only the log records them.
+                            crate::diag::log_info(&format!("UPDATE check failed: {error}"));
+                            self.update_status = crate::update::UpdateStatus::Failed {
+                                checked_at: Instant::now(),
+                            };
+                        }
                     }
                 }
                 Event::WinFspInstalled { result } => {
@@ -2720,12 +2879,66 @@ impl ClientApp {
             }
         }
 
+        // Compose the update-status lines before entering the dialog closure,
+        // which captures these owned strings rather than borrowing `self`.
+        let status_line = match &self.update_status {
+            crate::update::UpdateStatus::NotChecked => t!("about-status-not-checked").to_string(),
+            crate::update::UpdateStatus::Checking => t!("about-status-checking").to_string(),
+            crate::update::UpdateStatus::UpToDate { .. } => {
+                t!("about-status-up-to-date").to_string()
+            }
+            crate::update::UpdateStatus::Available { .. } => {
+                t!("about-status-available").to_string()
+            }
+            crate::update::UpdateStatus::Skipped { .. } => t!("about-status-skipped").to_string(),
+            crate::update::UpdateStatus::Failed { .. } => t!("about-status-failed").to_string(),
+        };
+        let latest_line = self.update_status.latest_tag().map(|tag| {
+            t!(
+                "about-latest-version",
+                version = &crate::update::version::display(tag)
+            )
+            .to_string()
+        });
+        let checked_line = self.update_status.checked_at().map(|at| {
+            let ago = t!("status-scan-seconds-ago", seconds = at.elapsed().as_secs()).to_string();
+            t!("about-last-checked", time = &ago).to_string()
+        });
+        // Interaction facts are read before the closure; clicks are recorded
+        // into local flags and applied to `self` after the closure ends.
+        let update_checking = matches!(self.update_status, crate::update::UpdateStatus::Checking);
+        let ignore_tag = if self.update_status.is_available() {
+            self.update_status.latest_tag().map(str::to_owned)
+        } else {
+            None
+        };
+        let can_unignore = matches!(
+            self.update_status,
+            crate::update::UpdateStatus::Skipped { .. }
+        );
+        let mut auto_check = self.config.update_enabled;
+        let mut want_check_now = false;
+        let mut want_ignore: Option<String> = None;
+        let mut want_unignore = false;
+
         ui.dialog("about").title("RustWebDavClient").children(|ui| {
+            let accent = ui.theme().accent;
             if ui
                 .rich_text::<bool>(|t| {
                     t.text(t!("dlg-about-description"));
                     t.text("\n");
-                    t.text(t!("dlg-about-version", version = APP_VERSION));
+                    t.bold(t!("dlg-about-version", version = APP_VERSION))
+                        .text_color(accent);
+                    if let Some(latest) = &latest_line {
+                        t.text("\n");
+                        t.bold(latest).text_color(accent);
+                    }
+                    t.text("\n");
+                    t.text(&status_line);
+                    if let Some(checked) = &checked_line {
+                        t.text("\n");
+                        t.text(checked);
+                    }
                     t.text("\n");
                     t.link(t!("dlg-about-release-link"), true);
                 })
@@ -2735,12 +2948,49 @@ impl ClientApp {
                 open_releases_page();
             }
 
+            ui.switch(&mut auto_check, t!("about-auto-check"));
+
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui
+                    .button(t!("about-check-now"))
+                    .disabled(update_checking)
+                    .clicked()
+                {
+                    want_check_now = true;
+                }
+                if let Some(tag) = &ignore_tag
+                    && ui.button(t!("about-ignore-version")).clicked()
+                {
+                    want_ignore = Some(tag.clone());
+                }
+                if can_unignore && ui.button(t!("about-unignore-version")).clicked() {
+                    want_unignore = true;
+                }
+            });
+
             ui.row().w_fill().justify_end().children(|ui| {
                 if ui.button(t!("common-got-it")).primary().clicked() {
                     ui.close_dialog("about");
                 }
             });
         });
+
+        // Apply flags collected inside the dialog closure.
+        if auto_check != self.config.update_enabled {
+            self.config.update_enabled = auto_check;
+            if let Err(error) = config::save(&self.config) {
+                crate::diag::log_info(&format!("UPDATE switch save failed: {error}"));
+            }
+        }
+        if want_check_now {
+            self.start_update_check();
+        }
+        if let Some(tag) = want_ignore {
+            self.set_ignored_update(&tag);
+        }
+        if want_unignore {
+            self.set_ignored_update("");
+        }
 
         if let Some(id) = self.pending_delete_profile.clone() {
             let name = self
@@ -2965,9 +3215,24 @@ impl App for ClientApp {
             // The skin comes from `ui::theme` through `Options::themes`; it is
             // not overridden here, so light and dark stay one definition.
             self.worker = Some(Worker::new(ui.waker()));
+            // The system notification client needs the event-loop waker, so it
+            // is created here on the first frame. A failure is logged once and
+            // simply leaves the update notice undelivered.
+            match Notifications::new("RustWebDavClient", ui.waker()) {
+                Ok(notifications) => self.notifications = Some(notifications),
+                Err(error) => {
+                    crate::diag::log_info(&format!("UPDATE notifications unavailable: {error}"));
+                }
+            }
             self.poll_mounts();
             self.ensure_supervisor();
             self.refresh_probes();
+            // One-shot update check. Failures stay in the log; the user is
+            // never interrupted by a network problem on startup. A user who
+            // turned the check off gets no request at all.
+            if self.config.update_enabled {
+                self.start_update_check();
+            }
         } else {
             self.poll_mounts_if_due();
         }
@@ -2980,6 +3245,14 @@ impl App for ClientApp {
             self.refresh_probes();
         }
         self.handle_events();
+
+        // A clicked system notification bring the window forward. `clicked`
+        // must be polled every frame; its waker requests a frame on each click.
+        if let Some(notifications) = &self.notifications
+            && !notifications.clicked().is_empty()
+        {
+            ui.focus_window();
+        }
 
         // Buttons read the pending record, and poll_mounts() has just refreshed
         // the states it is checked against, so this is the one place it can be

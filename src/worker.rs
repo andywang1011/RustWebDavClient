@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use cpui::{Waker, t};
 
 use crate::mount::winfsp_install;
+use crate::update::{self, ReleaseInfo};
 use crate::webdav::{ConnectionProfile, DavClient, DavError, DavItem, ErrorCategory};
 
 /// A single unit of remote work.
@@ -54,6 +55,12 @@ pub enum Job {
     /// Download and silently install WinFsp. Runs on the worker thread so the
     /// GUI stays responsive during the network transfer and MSI install.
     InstallWinFsp,
+    /// One-shot GitHub release check. The UI submits this once on startup;
+    /// failures are logged and never shown to the user. The local version is
+    /// passed in so the worker needs no dependency on the app module.
+    CheckUpdate {
+        local_version: String,
+    },
 }
 
 /// Why a reachability probe failed.
@@ -98,6 +105,11 @@ pub enum Event {
     /// success message; `Err` explains why mounting remains unavailable.
     WinFspInstalled {
         result: Result<String, String>,
+    },
+    /// Result of the startup update check. `Ok` carries the parsed release;
+    /// `Err` is a silent failure the UI only writes to the log.
+    UpdateChecked {
+        result: Result<ReleaseInfo, String>,
     },
 }
 
@@ -240,6 +252,10 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
         Job::InstallWinFsp => Some(Event::WinFspInstalled {
             result: winfsp_install::install(),
         }),
+        Job::CheckUpdate { local_version } => {
+            let result = update::check::latest(&local_version);
+            Some(Event::UpdateChecked { result })
+        }
     }
 }
 

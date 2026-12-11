@@ -202,7 +202,7 @@ dlg-winfsp-installing = 正在下载并安装，请稍候…
 dlg-winfsp-later = 暂不安装
 dlg-winfsp-install = 安装
 dlg-about-description = 基于 Rust 与 cpui 构建的轻量级 WebDAV 桌面客户端，支持将 WebDAV 服务挂载为网络磁盘。
-dlg-about-version = 版本：{ $version }
+dlg-about-version = 本地版本：{ $version }
 dlg-about-release-link = 查看发布与下载
 dlg-delete-service-title = 删除服务
 dlg-delete-service-body = 确定要删除 “{ $name }” 吗？连接配置、缓存目录以及尚未上传的文件都会被一并移除，且无法恢复。
@@ -349,3 +349,21 @@ task-registered = 已注册计划任务「{ $name }」，登录时自动运行�
 task-com-fallback = 任务计划程序不可用（{ $error }），已改用注册表启动项，登录时自动运行：{ $command }
 task-com-note = （任务计划程序：{ $error }）
 task-uninstalled = 已删除开机启动项{ $note }
+
+# ---- 更新通知 ------------------------------------------------------------
+notify-update-title = 发现新版本
+notify-update-body = 新版本 { $version } 已发布，可在「关于」中前往项目地址升级
+
+# ---- 关于：更新状态 ------------------------------------------------------
+about-status-not-checked = 尚未检查更新
+about-status-checking = 正在检查更新…
+about-status-up-to-date = 当前已是最新版本
+about-status-available = 发现新版本
+about-status-skipped = 发现新版本（已忽略）
+about-status-failed = 更新检查失败
+about-latest-version = 最新版本：{ $version }
+about-last-checked = 检查于 { $time }
+about-auto-check = 启动时检查更新
+about-check-now = 检查更新
+about-ignore-version = 忽略此版本
+about-unignore-version = 取消忽略

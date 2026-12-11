@@ -202,7 +202,7 @@ dlg-winfsp-installing = Downloading and installing, please wait…
 dlg-winfsp-later = Not now
 dlg-winfsp-install = Install
 dlg-about-description = A lightweight WebDAV desktop client built with Rust and cpui; mounts WebDAV services as network drives.
-dlg-about-version = Version: { $version }
+dlg-about-version = Local version: { $version }
 dlg-about-release-link = View releases and downloads
 dlg-delete-service-title = Delete service
 dlg-delete-service-body = Delete “{ $name }”? Its connection settings, its cache directory and any files not yet uploaded are removed with it, and cannot be recovered.
@@ -349,3 +349,21 @@ task-registered = Scheduled task “{ $name }” registered to run at logon: { $
 task-com-fallback = Task Scheduler unavailable ({ $error }); fell back to a registry startup entry: { $command }
 task-com-note = (Task Scheduler: { $error })
 task-uninstalled = Removed the logon startup entry{ $note }
+
+# ---- Update notification -------------------------------------------------
+notify-update-title = New version available
+notify-update-body = Version { $version } is available. Open About to visit the project page and upgrade.
+
+# ---- About: update status ------------------------------------------------
+about-status-not-checked = Update not checked yet
+about-status-checking = Checking for updates…
+about-status-up-to-date = You are up to date
+about-status-available = New version available
+about-status-skipped = New version available (ignored)
+about-status-failed = Update check failed
+about-latest-version = Latest version: { $version }
+about-last-checked = Last checked: { $time }
+about-auto-check = Check for updates on startup
+about-check-now = Check for updates
+about-ignore-version = Ignore this version
+about-unignore-version = Stop ignoring

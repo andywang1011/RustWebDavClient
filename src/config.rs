@@ -54,7 +54,14 @@ impl ThemeChoice {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// Default for the startup update-check switch. A bool's derived default is
+/// `false`, but both a fresh install and an upgraded config should keep the
+/// update notice enabled, so this field needs an explicit `true` default.
+fn default_update_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     pub profiles: Vec<ConnectionProfile>,
     pub last_profile: usize,
@@ -75,6 +82,34 @@ pub struct Config {
     /// system", which is what older config files get.
     #[serde(default)]
     pub theme: ThemeChoice,
+    /// Whether the one-shot startup update check runs. Absent means enabled,
+    /// so existing users keep getting notices after upgrading.
+    #[serde(default = "default_update_enabled")]
+    pub update_enabled: bool,
+    /// The exact release tag the user chose to ignore. A matching release
+    /// stays silent until a different tag arrives or the user clears it.
+    #[serde(default)]
+    pub update_skipped_tag: String,
+    /// Unix seconds of the last completed update check. Persisted so the
+    /// About dialog can still name the last check after a restart.
+    #[serde(default)]
+    pub update_last_check: Option<u64>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            profiles: Vec::new(),
+            last_profile: 0,
+            autostart_enabled: false,
+            winfsp_install_declined: false,
+            language: String::new(),
+            theme: ThemeChoice::System,
+            update_enabled: default_update_enabled(),
+            update_skipped_tag: String::new(),
+            update_last_check: None,
+        }
+    }
 }
 
 impl Config {
@@ -663,6 +698,33 @@ mod tests {
         let text = serde_json::to_string(&config).expect("serialize");
         let restored: Config = serde_json::from_str(&text).expect("deserialize");
         assert!(restored.autostart_enabled);
+    }
+
+    #[test]
+    fn update_check_defaults_to_enabled_for_new_and_legacy_configs() {
+        assert!(Config::default().update_enabled);
+        // A config written before the switch existed must opt in, otherwise
+        // existing users would silently stop receiving update notices.
+        let legacy = r#"{"profiles":[],"last_profile":0}"#;
+        let config: Config = serde_json::from_str(legacy).expect("legacy config");
+        assert!(config.update_enabled);
+        assert!(config.update_skipped_tag.is_empty());
+        assert_eq!(config.update_last_check, None);
+    }
+
+    #[test]
+    fn update_preferences_round_trip() {
+        let config = Config {
+            update_enabled: false,
+            update_skipped_tag: "v0.3.0".to_owned(),
+            update_last_check: Some(1_765_000_000),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&config).expect("serialize");
+        let restored: Config = serde_json::from_str(&text).expect("deserialize");
+        assert!(!restored.update_enabled);
+        assert_eq!(restored.update_skipped_tag, "v0.3.0");
+        assert_eq!(restored.update_last_check, Some(1_765_000_000));
     }
 
     #[test]

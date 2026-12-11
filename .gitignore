@@ -51,6 +51,7 @@ desktop.ini
 # Local development notes and design records (not distributed)
 docs/
 scripts/
+backup/
 
 # Local test config with machine-specific paths and profile IDs
 tests/**/config.ps1

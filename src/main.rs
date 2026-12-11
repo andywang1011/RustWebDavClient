@@ -19,6 +19,7 @@ mod message_window;
 mod mount;
 mod task;
 mod ui;
+mod update;
 mod webdav;
 mod worker;
 
