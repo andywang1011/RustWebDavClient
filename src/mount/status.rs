@@ -508,6 +508,13 @@ impl Heartbeat {
     /// category out of the message text means i18n can never break the
     /// "never retry a 401/403" rule.
     pub fn set_failed(&self, error: String, category: ErrorCategory) {
+        // Log the stable code alongside the text so log analysis never has to
+        // match localised messages. The status file carries the same code.
+        let id = self.state.lock().unwrap().profile_id.clone();
+        crate::diag::log_info(&format!(
+            "MOUNT FAILED [{id}] code={} error={error}",
+            category.code()
+        ));
         Self::publish(&self.state, |guard| {
             guard.state = MountState::Failed;
             guard.error = Some(error);

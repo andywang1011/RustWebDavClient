@@ -624,7 +624,7 @@ impl WritebackManager {
             body,
             cpui::t!("writeback-path", path = path),
             cpui::t!("writeback-error", error = &error_text),
-            cpui::t!("writeback-detail", detail = &detail),
+            cpui::t!("writeback-log-path", path = &detail),
         );
         // Never block a WinFsp callback thread on a modal dialog. The helper
         // spawns a detached --notify process, so this thread returns at once.

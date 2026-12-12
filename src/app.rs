@@ -720,6 +720,9 @@ impl ClientApp {
                 if !self.mount_states.contains_key(&profile.id) {
                     crate::mount::prepare_service_cache(&profile);
                 }
+                // Wake a suspended supervisor at once: a corrected address
+                // should be retried without waiting for the 5s config poll.
+                crate::mount::signal::notify();
                 true
             }
             Err(error) => {
@@ -848,7 +851,7 @@ impl ClientApp {
             self.status = t!(
                 "status-mount-failed",
                 name = &profile.display_name(),
-                reason = &reason
+                error = &reason
             )
             .to_string();
             return;
@@ -1872,9 +1875,9 @@ impl ClientApp {
             ui.spacer();
             let dark = ui.theme().is_dark();
             let (icon, label) = if dark {
-                (IconName::Sun, t!("theme-switch-to-light").to_string())
+                (IconName::Sun, t!("theme-switch-light").to_string())
             } else {
-                (IconName::Moon, t!("theme-switch-to-dark").to_string())
+                (IconName::Moon, t!("theme-switch-dark").to_string())
             };
             // The icon names the side the click lands on; the text stays as
             // the accessible name because `icon_only` hides it.
@@ -3796,7 +3799,7 @@ mod tests {
         let expected = t!(
             "status-mount-failed",
             name = "自动挂载测试",
-            reason = &t!("drive-mount-conflict").to_string()
+            error = &t!("drive-mount-conflict").to_string()
         )
         .to_string();
         assert_eq!(app.status, expected, "status was {}", app.status);

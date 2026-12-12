@@ -2,25 +2,77 @@
 //!
 //! The executable is linked as a Windows GUI application, so it has no
 //! console and `eprintln!` is not usable. Many code paths run without a main
-//! window (one-shot commands, the mount subprocess, the supervisor and WinFsp
-//! callbacks), so messages are shown by spawning a second instance of this
-//! executable with `--notify`, which renders a cpui `alert_dialog` using the
-//! same theme as the main window. Informational details always go through
-//! `logging` into the shared date-rotated log next to the executable.
+//! window (one-shot commands, the mount subprocess and WinFsp callbacks), so
+//! messages are shown by spawning a second instance of this executable with
+//! `--notify`. That child posts a Windows system notification; if the service
+//! refuses, the failure is recorded in the same log. Informational details
+//! always go through `logging` into the shared date-rotated log next to the
+//! executable.
 
 use std::process::Command;
 
 use cpui::t;
+use cpui_notify::{Notification, Notifications, Waker};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use crate::logging::{self, TAG_APP, TAG_AUTOSTART};
 
+/// Severity of a diagnostic, used as the log prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    /// Only constructed by `show_warning`, used by the winfsp write-back path.
+    #[cfg_attr(not(feature = "winfsp"), allow(dead_code))]
+    Warning,
+    Error,
+}
+
+impl Level {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warning => "WARNING",
+            Self::Error => "ERROR",
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Format one APP log line. An empty title keeps the original plain message
+/// so informational lines do not change shape after the refactor.
+fn format_log_line(level: Level, title: &str, message: &str) -> String {
+    if title.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{} [{title}] {message}", level.label())
+    }
+}
+
+/// Unified diagnostic outlet: `log` writes the shared APP log, `notify` posts a
+/// Windows system notification from a detached child. The two switches are
+/// independent, so a caller can log only, notify only, or do both.
+pub fn report(level: Level, title: &str, message: &str, log: bool, notify: bool) {
+    if log {
+        logging::append(TAG_APP, &format_log_line(level, title, message));
+    }
+    if notify {
+        spawn_notification(level.kind(), title, message);
+    }
+}
+
 /// Append an informational line to today's unified log.
 /// Failures are deliberately ignored: logging must never break startup.
 pub fn log_info(message: &str) {
-    logging::append(TAG_APP, message);
+    report(Level::Info, "", message, true, false);
 }
 
 /// Append one autostart event to today's unified log.
@@ -33,30 +85,43 @@ pub fn log_line(json: &str) {
 /// Log and show an informational result (used by `--install-task` /
 /// `--uninstall-task`, where the user needs to see success as well as failure).
 pub fn show_info(title: &str, message: &str) {
-    log_info(&format!("INFO [{title}] {message}"));
-    spawn_message_window("info", title, message);
+    report(Level::Info, title, message, true, true);
 }
 
-/// Log and show a fatal error. The message window is separate so the user can
-/// read it before the calling process exits.
+/// Log and show a fatal error. The notification is posted by a detached child
+/// so the user can read it after the calling process exits.
 pub fn show_error(title: &str, message: &str) {
-    log_info(&format!("ERROR [{title}] {message}"));
-    spawn_message_window("error", title, message);
+    report(Level::Error, title, message, true, true);
 }
 
-/// Log and show a warning with the same cpui message window.
+/// Log and show a warning with the same detached notification child.
 pub fn show_warning(title: &str, message: &str) {
-    log_info(&format!("WARNING [{title}] {message}"));
-    spawn_message_window("warning", title, message);
+    report(Level::Warning, title, message, true, true);
 }
 
-/// Launch a standalone cpui window in a detached process.
+/// Show a message as a Windows system notification from a windowless process.
 ///
-/// Using a separate process keeps WinFsp callback threads and the headless
-/// supervisor free of any GUI event loop, and gives the dialog its own main
-/// thread for winit. The child is fire-and-forget: the caller must not block
-/// waiting for the user, especially on a filesystem callback path.
-fn spawn_message_window(kind: &str, title: &str, message: &str) {
+/// This runs in the detached `--notify` child, which has no cpui window and no
+/// event loop. `cpui-notify` needs only a `Waker` to post a toast; the empty
+/// closure is enough because error notices are read, not clicked. The toast
+/// remains visible after this short-lived process exits.
+///
+/// Returns the service error so the caller can log it when notifications are
+/// disabled or unavailable.
+pub fn show_system_notification(title: &str, message: &str) -> Result<(), cpui_notify::Error> {
+    let notifications = Notifications::new("RustWebDavClient", Waker::new(|| {}))?;
+    let notification = Notification::new(title.to_owned())
+        .body(message.to_owned())
+        .show_in_front(true);
+    notifications.send("diagnostic", notification)
+}
+
+/// Spawn a detached child that posts the notification.
+///
+/// Using a separate process keeps WinFsp callback threads free of any GUI or
+/// COM setup, and lets the caller return at once even on a filesystem callback
+/// path. The child is fire-and-forget.
+fn spawn_notification(kind: &str, title: &str, message: &str) {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -70,21 +135,14 @@ fn spawn_message_window(kind: &str, title: &str, message: &str) {
     #[cfg(windows)]
     {
         // The parent is a GUI process with no console; detach the child from
-        // any inherited console handles. CREATE_NO_WINDOW does not suppress
-        // the cpui window because that is a real GUI window, not a console.
+        // any inherited console handles.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
     if let Err(error) = command.spawn() {
-        log_info(
-            &t!(
-                "log-notify-failed",
-                error = error.to_string(),
-                title = title,
-                message = message
-            )
-            .to_string(),
-        );
+        log_info(&format!(
+            "NOTIFY failed to spawn child: {error}; title=[{title}] message=[{message}]"
+        ));
     }
 }
 
@@ -95,7 +153,7 @@ fn notify_command_args<'a>(kind: &'a str, title: &'a str, message: &'a str) -> [
 
 #[cfg(test)]
 mod tests {
-    use super::notify_command_args;
+    use super::{Level, format_log_line, notify_command_args};
 
     #[test]
     fn notify_args_keep_message_verbatim() {
@@ -104,5 +162,38 @@ mod tests {
         let message = "第一行\n第二行：路径 C:\\测试";
         let args = notify_command_args("warning", "测试标题", message);
         assert_eq!(args, ["--notify", "warning", "测试标题", message]);
+    }
+
+    #[test]
+    fn plain_log_line_keeps_message_without_title() {
+        // log_info passes an empty title; its output must stay byte-identical
+        // to the pre-refactor plain log line.
+        assert_eq!(format_log_line(Level::Info, "", "原始日志"), "原始日志");
+    }
+
+    #[test]
+    fn titled_log_line_uses_level_prefix() {
+        assert_eq!(
+            format_log_line(Level::Error, "挂载失败", "HTTP 401"),
+            "ERROR [挂载失败] HTTP 401"
+        );
+        assert_eq!(
+            format_log_line(Level::Warning, "写回", "重试"),
+            "WARNING [写回] 重试"
+        );
+        assert_eq!(
+            format_log_line(Level::Info, "任务", "已注册"),
+            "INFO [任务] 已注册"
+        );
+    }
+
+    #[test]
+    fn level_values_match_log_and_cli_formats() {
+        assert_eq!(Level::Info.label(), "INFO");
+        assert_eq!(Level::Warning.label(), "WARNING");
+        assert_eq!(Level::Error.label(), "ERROR");
+        assert_eq!(Level::Info.kind(), "info");
+        assert_eq!(Level::Warning.kind(), "warning");
+        assert_eq!(Level::Error.kind(), "error");
     }
 }

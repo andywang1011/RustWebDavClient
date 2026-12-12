@@ -50,7 +50,7 @@ status-uploaded = 已上传 { $name }
 status-supervisor-started = 自动挂载守护已启动
 status-supervisor-failed = 自动挂载守护启动失败：{ $error }
 status-mount-no-drive = 请先在配置中指定盘符
-status-mount-failed = 无法挂载 { $name }：{ $reason }
+status-mount-failed = 无法挂载 { $name }：{ $error }
 status-mount-no-winfsp = 请先安装 WinFsp，网络磁盘挂载不可用
 status-mounting = 正在挂载 { $name } → { $drive }
 status-mount-spawn-failed = 启动挂载失败：{ $error }
@@ -243,7 +243,7 @@ writeback-body = 写回服务器失败，文件已保留在本地缓存并将自
 writeback-discard-body = 写回服务器失败，缓存模式为 “{ $mode }”，不会排队重试，本地副本已丢弃。请重新保存该文件。
 writeback-path = 路径：{ $path }
 writeback-error = 错误：{ $error }
-writeback-detail = 详情：{ $detail }
+writeback-log-path = 详情：{ $path }
 cli-profile-not-found = 找不到 id 为 { $id } 的服务，请检查配置。
 cli-no-profile = 没有已保存的连接，请先在图形界面中保存一个连接。
 cli-winfsp-missing = 未检测到 WinFsp 安装，请先安装后再挂载网络磁盘。
@@ -253,7 +253,7 @@ cli-mount-already-running = 该服务的挂载进程已在运行，请先卸载�
 cli-gui-start-failed = 界面启动失败：{ $error }
 
 # ---- WebDAV 错误前缀 ----------------------------------------------------
-dav-http-failed = { $method } 失败：HTTP { $status } { $detail }
+dav-http-failed = { $method } 失败：HTTP { $status } { $error }
 dav-network-failed = 网络连接失败：{ $error }
 dav-xml-failed = 服务器返回的 XML 无法解析：{ $error }
 dav-invalid-url = 地址无效：{ $error }
@@ -298,15 +298,17 @@ err-drive-system-conflict = 盘符 { $drive } 已被系统占用
 
 # ---- 后台日志 -----------------------------------------------------------
 log-mounted = WebDAV 已挂载为 { $drive }；关闭进程即卸载。
-log-retry = { $reason }；{ $delay } 后重试
+log-retry = { $error }；{ $delay } 后重试
 log-probe-ok = 服务可达
 log-auth-stop = 认证失败，停止重试：{ $error }
+log-path-not-found = 地址或路径不存在：{ $error }
 log-network-timeout = 等待网络超时：{ $error }
 log-auth-suspended = 认证失败，挂起直到凭据变更：{ $error }
+log-path-suspended = 地址错误，挂起直到配置变更：{ $error }
 log-watch-start = 开始守护服务
 log-watch-stop-auto = 守护结束：自动挂载已关闭
 log-watch-stop-deleted = 守护结束：服务已删除
-log-credentials-changed = 凭据已更新，恢复挂载尝试
+log-config-changed = 服务配置已变更，恢复挂载尝试
 log-adopt-user = 接管用户重新挂载的进程
 log-adopt-existing = 接管已有挂载
 log-adopt-exited = 接管的挂载已退出
@@ -333,8 +335,7 @@ log-fault-injection-triggered = 故障注入：模拟 PUT 失败（WEBDAV_WRITEB
 log-cache-lost = 缓存文件已丢失，放弃该次写回
 log-retry-reset = 重试前检测到文件被修改，重新计时
 log-put-failed = PUT 失败：HTTP { $status }
-log-notify-no-exe = ERROR [消息窗口] 无法定位程序文件：{ $error }
-log-notify-failed = ERROR [消息窗口] 无法显示：{ $error }；标题={ $title }；内容={ $message }
+log-notify-no-exe = ERROR [通知] 无法定位程序文件：{ $error }
 
 # ---- 凭据与开机启动 -----------------------------------------------------
 err-cipher-length = 密文长度无效
@@ -350,9 +351,11 @@ task-com-fallback = 任务计划程序不可用（{ $error }），已改用注�
 task-com-note = （任务计划程序：{ $error }）
 task-uninstalled = 已删除开机启动项{ $note }
 
-# ---- 更新通知 ------------------------------------------------------------
+# ---- 系统通知 ------------------------------------------------------------
 notify-update-title = 发现新版本
 notify-update-body = 新版本 { $version } 已发布，可在「关于」中前往项目地址升级
+notify-path-title = 自动挂载已暂停
+notify-path-body = 服务「{ $name }」的地址返回 404，已停止自动重试。修改地址或凭据后将自动恢复。
 
 # ---- 关于：更新状态 ------------------------------------------------------
 about-status-not-checked = 尚未检查更新

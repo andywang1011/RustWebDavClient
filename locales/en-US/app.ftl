@@ -50,7 +50,7 @@ status-uploaded = Uploaded { $name }
 status-supervisor-started = Auto-mount supervisor started
 status-supervisor-failed = Failed to start auto-mount supervisor: { $error }
 status-mount-no-drive = Please assign a drive letter in the configuration first
-status-mount-failed = Failed to mount { $name }: { $reason }
+status-mount-failed = Failed to mount { $name }: { $error }
 status-mount-no-winfsp = Install WinFsp before mounting a network drive
 status-mounting = Mounting { $name } → { $drive }
 status-mount-spawn-failed = Failed to start mount: { $error }
@@ -243,7 +243,7 @@ writeback-body = Failed to write back to the server; the file is kept in the loc
 writeback-discard-body = Write-back failed under the “{ $mode }” cache mode. Nothing is queued for retry and the local copy has been discarded; please save the file again.
 writeback-path = Path: { $path }
 writeback-error = Error: { $error }
-writeback-detail = Details: { $detail }
+writeback-log-path = Details: { $path }
 cli-profile-not-found = Service with id { $id } not found; check your configuration.
 cli-no-profile = No saved connections; save one in the GUI first.
 cli-winfsp-missing = WinFsp not detected; install it before mounting a network drive.
@@ -253,7 +253,7 @@ cli-mount-already-running = This service is already mounted; unmount it before s
 cli-gui-start-failed = Failed to start the UI: { $error }
 
 # ---- WebDAV error prefixes ----------------------------------------------
-dav-http-failed = { $method } failed: HTTP { $status } { $detail }
+dav-http-failed = { $method } failed: HTTP { $status } { $error }
 dav-network-failed = Network connection failed: { $error }
 dav-xml-failed = Could not parse the XML returned by the server: { $error }
 dav-invalid-url = Invalid address: { $error }
@@ -298,15 +298,17 @@ err-drive-system-conflict = Drive { $drive } is already used by the system
 
 # ---- Background log -----------------------------------------------------
 log-mounted = WebDAV mounted as { $drive }; close this process to unmount.
-log-retry = { $reason }; retrying in { $delay }
+log-retry = { $error }; retrying in { $delay }
 log-probe-ok = Service reachable
 log-auth-stop = Authentication failed, stopping retries: { $error }
+log-path-not-found = Address or path not found: { $error }
 log-network-timeout = Timed out waiting for the network: { $error }
 log-auth-suspended = Authentication failed; suspended until credentials change: { $error }
+log-path-suspended = Invalid address; suspended until configuration changes: { $error }
 log-watch-start = Watching service
 log-watch-stop-auto = Watch ended: auto-mount is disabled
 log-watch-stop-deleted = Watch ended: service was deleted
-log-credentials-changed = Credentials updated, resuming mount attempts
+log-config-changed = Service configuration changed, resuming mount attempts
 log-adopt-user = Adopted a user-remounted process
 log-adopt-existing = Adopted an existing mount
 log-adopt-exited = Adopted mount exited
@@ -333,8 +335,7 @@ log-fault-injection-triggered = Fault injection: simulating PUT failure (WEBDAV_
 log-cache-lost = Cache file missing, abandoning this write-back
 log-retry-reset = File changed before retry; restarting the timer
 log-put-failed = PUT failed: HTTP { $status }
-log-notify-no-exe = ERROR [message window] Cannot locate the program file: { $error }
-log-notify-failed = ERROR [message window] Cannot display: { $error }; title={ $title }; message={ $message }
+log-notify-no-exe = ERROR [notification] Cannot locate the program file: { $error }
 
 # ---- Credentials and logon startup --------------------------------------
 err-cipher-length = Invalid ciphertext length
@@ -350,9 +351,11 @@ task-com-fallback = Task Scheduler unavailable ({ $error }); fell back to a regi
 task-com-note = (Task Scheduler: { $error })
 task-uninstalled = Removed the logon startup entry{ $note }
 
-# ---- Update notification -------------------------------------------------
+# ---- System notifications ------------------------------------------------
 notify-update-title = New version available
 notify-update-body = Version { $version } is available. Open About to visit the project page and upgrade.
+notify-path-title = Auto-mount paused
+notify-path-body = The address of "{ $name }" returned 404. Automatic retries have stopped. Edit the address or credentials to resume.
 
 # ---- About: update status ------------------------------------------------
 about-status-not-checked = Update not checked yet

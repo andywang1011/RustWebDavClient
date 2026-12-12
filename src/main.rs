@@ -33,27 +33,20 @@ fn main() {
     // before any code path (including `--notify`) renders a message.
     i18n::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // A standalone cpui window used by headless/GUI-less paths to show a
-    // message without a Win32 MessageBox. Highest priority: it is internal
-    // and must never be mistaken for a GUI or mount invocation.
-    if let Some((kind, title, message)) = notify_args(&args) {
-        if let Err(error) = message_window::run(&title, &message, kind) {
-            // The window itself failed; falling back to a native box would
-            // defeat the point, so keep the diagnostic in the unified log.
-            diag::log_info(
-                &t!(
-                    "log-notify-failed",
-                    error = error.to_string(),
-                    title = &title,
-                    message = &message
-                )
-                .to_string(),
-            );
+    // Internal channel for headless/GUI-less paths: a detached child posts a
+    // Windows notification. Highest priority: it is internal and must never be
+    // mistaken for a GUI or mount invocation.
+    if let Some((_kind, title, message)) = notify_args(&args) {
+        match diag::show_system_notification(&title, &message) {
+            Ok(()) => diag::log_info(&format!("NOTIFY toast [{title}]")),
+            Err(error) => diag::log_info(&format!(
+                "NOTIFY failed: {error}; title=[{title}] message=[{message}]"
+            )),
         }
         return;
     }
     // One-shot maintenance commands: register/remove the logon task. They
-    // report via a cpui message window because the binary has no console.
+    // report via a Windows notification because the binary has no console.
     if args.iter().any(|arg| arg == "--install-task") {
         match task::install() {
             Ok(message) => diag::show_info("RustWebDavClient", &message),
@@ -149,7 +142,7 @@ fn mount_error_title(category: ErrorCategory) -> String {
     }
 }
 
-/// Parse `--notify <kind> <title> <message>` for the standalone message window.
+/// Parse `--notify <kind> <title> <message>` for the notification child.
 /// `kind` is one of `info` / `error` / `warning`. Missing arguments are ignored
 /// so a partial invocation falls through to the normal GUI.
 fn notify_args(args: &[String]) -> Option<(message_window::MessageKind, String, String)> {

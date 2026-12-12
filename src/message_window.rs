@@ -1,16 +1,13 @@
-//! Standalone cpui message window.
+//! Standalone cpui message window (kept, no longer used in production).
 //!
-//! The application is linked as a GUI subsystem binary and several code paths
-//! have no main window: one-shot command-line commands, the `--mount`
-//! subprocess, the headless supervisor and WinFsp callback threads. Those
-//! paths cannot render a cpui dialog inside the main window, so they
-//! launch a second instance of this same executable with `--notify`. That
-//! process owns its own winit event loop on its own main thread and shows the
-//! message with the same theme as the main window.
+//! Headless/GUI-less paths now post Windows system notifications from a
+//! detached `--notify` child. This presenter is retained for reference and
+//! possible future use, but no production path calls it anymore.
 //!
-//! A popup window cannot be truly modal across process boundaries, but the
-//! component, colors and radius come from the same theme, so it reads as part
-//! of the same application.
+//! When invoked, it owns its own winit event loop on the child's main thread
+//! and shows the message with the same theme as the main window. A popup window
+//! cannot be truly modal across process boundaries, but the component, colors
+//! and radius come from the same theme, so it reads as part of the same app.
 
 use cpui::{App, Appearance, Options, Ui, t};
 
@@ -147,6 +144,9 @@ fn window_size(title: &str, message: &str) -> (f32, f32) {
 }
 
 /// Run the message window in this process. Blocks until the user dismisses it.
+///
+/// Kept for reference; production code no longer calls this.
+#[allow(dead_code)]
 pub fn run(title: &str, message: &str, kind: MessageKind) -> Result<(), cpui::Error> {
     let (width, height) = window_size(title, message);
     let options = Options::new(title)

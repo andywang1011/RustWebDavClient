@@ -104,7 +104,7 @@ fn backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str) -> bool
     log_event(
         "backoff",
         Some(id),
-        &t!("log-retry", reason = reason, delay = format!("{delay:?}")).to_string(),
+        &t!("log-retry", error = reason, delay = format!("{delay:?}")).to_string(),
         Some(*attempt),
         None,
     );
@@ -120,7 +120,7 @@ fn startup_backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str)
     log_event(
         "backoff",
         Some(id),
-        &t!("log-retry", reason = reason, delay = format!("{delay:?}")).to_string(),
+        &t!("log-retry", error = reason, delay = format!("{delay:?}")).to_string(),
         Some(*attempt),
         None,
     );
@@ -128,6 +128,7 @@ fn startup_backoff(id: &str, attempt: &mut u32, stop: &AtomicBool, reason: &str)
 }
 
 /// Outcome of the boot-time reachability probe.
+#[derive(Debug)]
 enum NetworkWait {
     /// Service answered a real WebDAV PROPFIND.
     Ready,
@@ -137,6 +138,9 @@ enum NetworkWait {
     /// with bad logins and can get our IP blocked, so the caller must suspend
     /// until the credentials change.
     AuthFailed(String),
+    /// The configured WebDAV address answered 404. A wrong path cannot heal
+    /// itself, so the caller suspends until the configuration changes.
+    ConfigFailed(String),
     /// The service stayed unreachable until the total budget ran out.
     Timeout,
 }
@@ -173,6 +177,16 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
                 );
                 return NetworkWait::AuthFailed(error.to_string());
             }
+            Err(error) if error.is_not_found() => {
+                log_event(
+                    "probe_path_not_found",
+                    Some(id),
+                    &t!("log-path-not-found", error = error.to_string()).to_string(),
+                    Some(attempt),
+                    None,
+                );
+                return NetworkWait::ConfigFailed(error.to_string());
+            }
             Err(error) => {
                 if started.elapsed() >= TOTAL_BUDGET {
                     log_event(
@@ -190,7 +204,7 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
                     Some(id),
                     &t!(
                         "log-retry",
-                        reason = &error.to_string(),
+                        error = &error.to_string(),
                         delay = format!("{delay:?}")
                     )
                     .to_string(),
@@ -205,9 +219,9 @@ fn wait_for_network(id: &str, profile: &ConnectionProfile, stop: &AtomicBool) ->
     }
 }
 
-/// A fingerprint of everything that affects authentication. When it changes,
-/// a previously blocked service is worth one fresh attempt; until then no bad
-/// credentials are sent again.
+/// A fingerprint of the URL and credentials. When it changes, a service
+/// suspended by 401/403 or 404 is worth one fresh attempt; until then no bad
+/// request is sent again.
 fn credential_fingerprint(profile: &ConnectionProfile) -> String {
     format!(
         "{}|{:?}|{}|{}|{}",
@@ -407,6 +421,9 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
     // logins can get the IP blocked. Remember the credential set that failed
     // and only try again after the user changes it.
     let mut auth_blocked: Option<String> = None;
+    // A 404 points at a wrong address/path. Like an auth block, it can only
+    // heal when the user edits the service, so no back-off is spent on it.
+    let mut config_blocked: Option<String> = None;
     idle.store(false, Ordering::Relaxed);
 
     loop {
@@ -439,24 +456,29 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
         };
 
         if suspended {
-            // A credential change is an explicit signal to retry a service
-            // blocked by 401/403. The supervisor reloads config every 5s, so
-            // this picks up a password edit made in the GUI.
-            if let Some(blocked) = &auth_blocked {
-                let fingerprint = credential_fingerprint(&profile);
-                if fingerprint != *blocked {
-                    log_event(
-                        "credentials_changed",
-                        Some(&id),
-                        &t!("log-credentials-changed").to_string(),
-                        None,
-                        None,
-                    );
-                    auth_blocked = None;
-                    suspended = false;
-                    idle.store(false, Ordering::Relaxed);
-                    attempt = 0;
-                }
+            // A URL or credential change is an explicit signal to retry a
+            // service blocked by 404 or 401/403. The supervisor reloads
+            // config every 5s, so this picks up edits made in the GUI.
+            let fingerprint = credential_fingerprint(&profile);
+            let auth_changed = auth_blocked
+                .as_ref()
+                .is_some_and(|blocked| fingerprint != *blocked);
+            let config_changed = config_blocked
+                .as_ref()
+                .is_some_and(|blocked| fingerprint != *blocked);
+            if auth_changed || config_changed {
+                log_event(
+                    "config_changed",
+                    Some(&id),
+                    &t!("log-config-changed").to_string(),
+                    None,
+                    None,
+                );
+                auth_blocked = None;
+                config_blocked = None;
+                suspended = false;
+                idle.store(false, Ordering::Relaxed);
+                attempt = 0;
             }
             let adopted = status::read_status(&id).and_then(|record| {
                 mount_active(&record, status::now_secs(), status::process_alive)
@@ -549,6 +571,30 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                     None,
                 );
                 auth_blocked = Some(credential_fingerprint(&profile));
+                suspended = true;
+                attempt = 0;
+                idle.store(true, Ordering::Relaxed);
+                continue;
+            }
+            NetworkWait::ConfigFailed(error) => {
+                // A wrong path is a configuration mistake, not a transient
+                // outage. Stop retrying, tell the user once, and wait for an
+                // edit to the address or credentials.
+                log_event(
+                    "path_suspended",
+                    Some(&id),
+                    &t!("log-path-suspended", error = &error).to_string(),
+                    None,
+                    None,
+                );
+                diag::report(
+                    diag::Level::Error,
+                    &t!("notify-path-title").to_string(),
+                    &t!("notify-path-body", name = &profile.name).to_string(),
+                    true,
+                    true,
+                );
+                config_blocked = Some(credential_fingerprint(&profile));
                 suspended = true;
                 attempt = 0;
                 idle.store(true, Ordering::Relaxed);
@@ -1152,6 +1198,11 @@ mod tests {
         let mut changed_user = base.clone();
         changed_user.username = "bob".into();
         assert_ne!(credential_fingerprint(&changed_user), original);
+
+        // A 404 block must also lift when the address is corrected.
+        let mut changed_url = base.clone();
+        changed_url.url = "https://dav.example/correct/".into();
+        assert_ne!(credential_fingerprint(&changed_url), original);
     }
 
     #[test]
@@ -1162,5 +1213,65 @@ mod tests {
         assert_eq!(attempt, 1);
         assert!(!backoff("svc_test", &mut attempt, &stop, "测试"));
         assert_eq!(attempt, 2);
+    }
+
+    #[test]
+    fn path_notification_text_renders_with_service_name() {
+        use cpui::t;
+
+        crate::i18n::install();
+        let title = t!("notify-path-title").to_string();
+        let body = t!("notify-path-body", name = "测试服务").to_string();
+        assert!(!title.is_empty());
+        assert!(body.contains("测试服务"));
+    }
+
+    #[test]
+    fn probe_404_stops_without_retrying() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::i18n::install();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let port = listener.local_addr().expect("local addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = std::thread::spawn(move || {
+            // Accept exactly one request. A retry would be refused and would
+            // show up as a transport error instead of ConfigFailed.
+            if let Ok((mut stream, _)) = listener.accept() {
+                server_hits.fetch_add(1, Ordering::Relaxed);
+                let mut buffer = [0u8; 1024];
+                let _ = stream.read(&mut buffer);
+                let response =
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/wrong/"),
+            ..Default::default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        // A watchdog keeps a hypothetical retry bug from hanging the suite.
+        let watchdog_stop = Arc::clone(&stop);
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            watchdog_stop.store(true, Ordering::Relaxed);
+        });
+
+        let outcome = wait_for_network("svc_404", &profile, stop.as_ref());
+        stop.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+        server.join().expect("test server thread");
+
+        assert!(
+            matches!(outcome, NetworkWait::ConfigFailed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 }

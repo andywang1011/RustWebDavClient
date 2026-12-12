@@ -38,7 +38,7 @@ impl fmt::Display for DavError {
                     "dav-http-failed",
                     method = *method,
                     status = *status,
-                    detail = detail
+                    error = detail
                 )
             ),
             DavError::Transport(e) => write!(f, "{}", t!("dav-network-failed", error = e)),
@@ -65,6 +65,16 @@ pub enum ErrorCategory {
 }
 
 impl ErrorCategory {
+    /// Stable, locale-independent machine code. Matches the serde representation
+    /// written to status files, so logs and status files share one vocabulary.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Network => "network",
+            Self::Other => "other",
+        }
+    }
+
     /// A short label suitable for a service card badge.
     pub fn label(self) -> String {
         match self {
@@ -90,6 +100,13 @@ impl DavError {
     /// bad credentials can get the client IP blocked by the server.
     pub fn is_auth(&self) -> bool {
         self.category() == ErrorCategory::Authentication
+    }
+
+    /// True for HTTP 404 on the configured WebDAV root. That means the
+    /// address/path is wrong, so retrying cannot help; callers should suspend
+    /// until the configuration changes instead of backing off.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, DavError::Http { status: 404, .. })
     }
 }
 
@@ -160,5 +177,37 @@ mod tests {
         };
         assert_eq!(error.category(), ErrorCategory::Other);
         assert_eq!(error.category().label(), "连接失败");
+        assert!(!error.is_not_found());
+    }
+
+    #[test]
+    fn error_category_codes_are_stable_and_match_serde() {
+        assert_eq!(ErrorCategory::Authentication.code(), "authentication");
+        assert_eq!(ErrorCategory::Network.code(), "network");
+        assert_eq!(ErrorCategory::Other.code(), "other");
+        assert_eq!(
+            serde_json::to_string(&ErrorCategory::Authentication).unwrap(),
+            "\"authentication\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCategory::Network).unwrap(),
+            "\"network\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCategory::Other).unwrap(),
+            "\"other\""
+        );
+    }
+
+    #[test]
+    fn not_found_is_a_config_error_not_an_auth_failure() {
+        let error = DavError::Http {
+            status: 404,
+            method: "PROPFIND",
+            detail: "Not Found".into(),
+        };
+        assert!(error.is_not_found());
+        assert!(!error.is_auth());
+        assert_eq!(error.category(), ErrorCategory::Other);
     }
 }
