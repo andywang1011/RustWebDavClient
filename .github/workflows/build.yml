@@ -131,15 +131,9 @@ jobs:
           path: artifact/
           if-no-files-found: error
 
-      - name: Package release archive
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          Compress-Archive -Path 'artifact\*' -DestinationPath 'RustWebDavClient.zip'
-
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: RustWebDavClient.zip
+          files: artifact/RustWebDavClient.exe
           generate_release_notes: true
