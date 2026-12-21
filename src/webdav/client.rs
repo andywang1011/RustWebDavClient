@@ -98,10 +98,14 @@ impl DavClient {
         }
         // The first response is the collection itself; the browser shows children only.
         items.retain(|item| normalize(&item.path) != current);
-        items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        // Fold each name to lowercase once instead of on every comparison.
+        // `sort_by_cached_key` keeps the sort stable and the key order —
+        // directories first, then case-insensitive name — identical.
+        items.sort_by_cached_key(|item| {
+            (
+                if item.is_dir { 0u8 } else { 1u8 },
+                item.name.to_lowercase(),
+            )
         });
         Ok(items)
     }

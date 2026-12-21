@@ -431,12 +431,13 @@ pub struct ClientApp {
     /// Failed mounts write an error and exit. Keep the last message in memory
     /// so the badge stays informative after the status file is cleaned up.
     failures: HashMap<String, String>,
-    /// A mount failure waiting to be shown as a bottom-right toast. Both the
-    /// title and body come from the shared helper used by the Windows system
-    /// notification, so the two channels word the same failure identically.
-    /// A failure point sets it once and `ui()` consumes it once; a fixed toast
-    /// key makes a following failure rewrite that card instead of stacking.
-    mount_failure_toast: Option<(String, String)>,
+    /// Mount failures waiting to be shown as bottom-right toasts. Each entry
+    /// is `(service id, title, body)`; the title and body come from the same
+    /// helper used by the Windows system notification, so both channels word
+    /// a failure identically. `ui()` drains the queue once per frame and keys
+    /// each toast by service id, so simultaneous failures keep separate cards
+    /// instead of the last one overwriting the rest.
+    mount_failure_toasts: Vec<(String, String, String)>,
     /// Services whose mount was requested while this window was open and whose
     /// result has not reached the status bar yet. A fast mount can go from no
     /// status file straight to a terminal state between two scans, so the
@@ -487,6 +488,11 @@ pub struct ClientApp {
     path: String,
     history: Vec<String>,
     items: Vec<DavItem>,
+    /// Cache of raw `DAV:getlastmodified` strings to their Chinese display text.
+    /// The browser repaints every frame; formatting each visible row on every
+    /// frame reparses the date and calls two Windows time APIs per cell. Keyed
+    /// by the raw string, cleared when the UI language changes.
+    time_display_cache: HashMap<String, String>,
     selected: Option<usize>,
     multi_selected: BTreeSet<usize>,
     filter: String,
@@ -557,7 +563,7 @@ impl ClientApp {
             service_selected: None,
             mount_states: HashMap::new(),
             failures: HashMap::new(),
-            mount_failure_toast: None,
+            mount_failure_toasts: Vec::new(),
             mount_result_intents: HashSet::new(),
             gui_notices: Vec::new(),
             reachability: HashMap::new(),
@@ -582,6 +588,7 @@ impl ClientApp {
             path: "/".into(),
             history: Vec::new(),
             items: Vec::new(),
+            time_display_cache: HashMap::new(),
             selected: None,
             multi_selected: BTreeSet::new(),
             filter: String::new(),
@@ -924,24 +931,26 @@ impl ClientApp {
             return;
         };
         let name = profile.display_name();
+        // A mount click is a fresh attempt: drop the prior failure record so
+        // that a retry failing for the identical reason still raises a toast.
+        // Without this, announce_failure's de-duplication sees an unchanged
+        // reason and stays silent, and the user gets no feedback at all.
+        self.failures.remove(id);
         if profile.drive.trim().is_empty() {
             let reason = t!("status-mount-no-drive").to_string();
             self.status = reason.clone();
-            self.mount_failure_toast =
-                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
+            self.queue_failure_toast(id, &name, ErrorCategory::Other, &reason);
             return;
         }
         if let Some(reason) = self.drive_conflict(&profile.drive, Some(id)) {
             self.status = t!("status-mount-failed", name = &name, error = &reason).to_string();
-            self.mount_failure_toast =
-                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
+            self.queue_failure_toast(id, &name, ErrorCategory::Other, &reason);
             return;
         }
         if !self.winfsp_available {
             let reason = t!("status-mount-no-winfsp").to_string();
             self.status = reason.clone();
-            self.mount_failure_toast =
-                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
+            self.queue_failure_toast(id, &name, ErrorCategory::Other, &reason);
             return;
         }
         match mount::spawn_mount(id, &profile.drive) {
@@ -965,8 +974,7 @@ impl ClientApp {
             }
             Err(error) => {
                 self.status = t!("status-mount-spawn-failed", error = &error).to_string();
-                self.mount_failure_toast =
-                    Some(mount_failure_text(ErrorCategory::Other, &name, &error));
+                self.queue_failure_toast(id, &name, ErrorCategory::Other, &error);
             }
         }
     }
@@ -1271,10 +1279,19 @@ impl ClientApp {
             .collect()
     }
 
+    /// Append one failure to the toast queue. The service id travels with the
+    /// text so the renderer can key each toast by service: failures of two
+    /// services paint two cards instead of one overwriting the other.
+    fn queue_failure_toast(&mut self, id: &str, name: &str, category: ErrorCategory, error: &str) {
+        let (title, body) = mount_failure_text(category, name, error);
+        self.mount_failure_toasts.push((id.to_owned(), title, body));
+    }
+
     /// Record a service's mount failure and queue a toast only when the
     /// failure is new or its reason changed. A repeated scan of the same
     /// failure stays silent, so the notification is not re-announced every
-    /// second. The UI consumes the queued text once under a fixed key.
+    /// second. Starting a fresh mount clears the record first, so a user's
+    /// retry that fails for the same reason still raises a new toast.
     fn announce_failure(&mut self, id: &str, error: String, category: ErrorCategory) {
         let changed = self.failures.get(id) != Some(&error);
         self.failures.insert(id.to_owned(), error.clone());
@@ -1284,7 +1301,7 @@ impl ClientApp {
                 .find_by_id(id)
                 .map(|profile| profile.display_name())
                 .unwrap_or_else(|| id.to_owned());
-            self.mount_failure_toast = Some(mount_failure_text(category, &name, &error));
+            self.queue_failure_toast(id, &name, category, &error);
         }
     }
 
@@ -1705,14 +1722,28 @@ impl ClientApp {
         if let Some(sort) = self.sort {
             let descending = sort.direction == SortDirection::Descending;
             match sort.column {
-                0 => self.items.sort_by(|a, b| {
-                    let order = match (a.is_dir, b.is_dir) {
-                        (true, false) => std::cmp::Ordering::Less,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-                    };
-                    if descending { order.reverse() } else { order }
-                }),
+                0 => {
+                    // Cache the lowercase key so each name is folded once. The
+                    // old comparator allocated a fresh lowercase string on every
+                    // one of the O(n log n) comparisons. `Reverse` preserves the
+                    // exact semantics: directories first, then by name, with the
+                    // whole order flipped when descending.
+                    if descending {
+                        self.items.sort_by_cached_key(|item| {
+                            std::cmp::Reverse((
+                                if item.is_dir { 0u8 } else { 1u8 },
+                                item.name.to_lowercase(),
+                            ))
+                        });
+                    } else {
+                        self.items.sort_by_cached_key(|item| {
+                            (
+                                if item.is_dir { 0u8 } else { 1u8 },
+                                item.name.to_lowercase(),
+                            )
+                        });
+                    }
+                }
                 2 => self.items.sort_by(|a, b| {
                     let order = a.size.unwrap_or(0).cmp(&b.size.unwrap_or(0));
                     if descending { order.reverse() } else { order }
@@ -2004,6 +2035,9 @@ impl ClientApp {
                     if item.clicked() {
                         ui.set_language(&tag);
                         self.config.language = tag;
+                        // Chinese display text is language-specific; the cache
+                        // must be rebuilt under the new language on next paint.
+                        self.time_display_cache.clear();
                         if let Err(error) = config::save(&self.config) {
                             self.status =
                                 t!("status-preferences-save-failed", error = &error.to_string())
@@ -2852,18 +2886,22 @@ impl ClientApp {
                     .resizable(),
                 TableColumn::new(&col_modified).w(180).resizable(),
             ];
+            // Fold the filter once, not once per row: the previous closure
+            // called `self.filter.to_lowercase()` on every item, allocating a
+            // fresh string N times per frame while the user typed.
+            let filter_lower = self.filter.to_lowercase();
             let visible: Vec<usize> = (0..self.items.len())
                 .filter(|&i| {
-                    self.filter.is_empty()
-                        || self.items[i]
-                            .name
-                            .to_lowercase()
-                            .contains(&self.filter.to_lowercase())
+                    filter_lower.is_empty()
+                        || self.items[i].name.to_lowercase().contains(&filter_lower)
                 })
                 .collect();
             // Borrow the row data separately: `column_widths` already holds a
             // mutable borrow of another field for the whole table lifetime.
             let items = &self.items;
+            // The table closure borrows `self` only through these locals, so
+            // the mutable time cache does not clash with the immutable items.
+            let time_cache = &mut self.time_display_cache;
             let chinese_time = cpui::i18n::language().as_deref() == Some("zh-CN");
 
             let table = ui
@@ -2900,7 +2938,7 @@ impl ClientApp {
                         .text_align(Align::End);
                     let modified = item.modified.as_deref().unwrap_or("");
                     let modified = if chinese_time {
-                        format_chinese_datetime(modified).unwrap_or_else(|| modified.to_owned())
+                        format_time_cached(time_cache, modified)
                     } else {
                         modified.to_owned()
                     };
@@ -3438,15 +3476,16 @@ impl App for ClientApp {
         }
         self.dialogs(ui);
 
-        // A mount failure is announced as a bottom-right toast. The title and
-        // body are the same pair the Windows system notification uses, so the
-        // two channels word one failure identically. A fixed key makes a later
-        // failure rewrite this card instead of stacking another one.
-        if let Some((title, body)) = self.mount_failure_toast.take() {
+        // Mount failures are announced as bottom-right toasts. The title and
+        // body are the same pair the Windows system notification uses, so both
+        // channels word one failure identically. Keying by service id keeps a
+        // failing service's card distinct from another's: a retry re-arms the
+        // same card, while different failures stack instead of overwriting.
+        for (id, title, body) in std::mem::take(&mut self.mount_failure_toasts) {
             ui.toast(title)
                 .warning()
                 .description(body)
-                .key("mount-failure");
+                .key(("mount-failure", id));
         }
 
         // Headless helpers leave notices here instead of pushing a Windows
@@ -3527,6 +3566,25 @@ fn open_logs_folder() {
     explore_path(&dir.to_string_lossy());
 }
 
+/// Format a raw `DAV:getlastmodified` value for the Chinese UI, caching by the
+/// raw string. The browser is immediate-mode and repaints every frame, so a
+/// plain `format_chinese_datetime` call would reparse the date and invoke two
+/// Windows time APIs for each visible row on each frame. With this cache the
+/// conversion happens once per distinct raw value per language; a repeated
+/// row is a hash lookup and a clone.
+///
+/// The caller clears the cache when the language changes. A value that fails
+/// to parse is cached as its own raw text so the fallback stays stable and is
+/// not recomputed every frame.
+fn format_time_cached(cache: &mut HashMap<String, String>, raw: &str) -> String {
+    if let Some(cached) = cache.get(raw) {
+        return cached.clone();
+    }
+    let display = format_chinese_datetime(raw).unwrap_or_else(|| raw.to_owned());
+    cache.insert(raw.to_owned(), display.clone());
+    display
+}
+
 fn format_size(size: Option<u64>) -> String {
     match size {
         None => "—".into(),
@@ -3550,19 +3608,20 @@ fn format_size(size: Option<u64>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::time::{Duration, Instant};
 
     use cpui::t;
 
     use super::{
         ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, ServiceRow,
-        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, is_settling, mount_failure_status,
-        mount_success_status, mounted_drive_path, probe_targets, scan_interval,
+        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, format_time_cached, is_settling,
+        mount_failure_status, mount_success_status, mounted_drive_path, probe_targets,
+        scan_interval,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
-    use crate::webdav::{ConnectionProfile, ErrorCategory};
+    use crate::webdav::{ConnectionProfile, DavItem, ErrorCategory};
 
     #[test]
     fn settle_window_is_active_only_before_deadline() {
@@ -4084,7 +4143,12 @@ mod tests {
         let mut app = app_with_drives(&["X:"]);
         let id = app.config.profiles[0].id.clone();
         app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
-        let (title, body) = app.mount_failure_toast.clone().expect("failure notice");
+        let (queued_id, title, body) = app
+            .mount_failure_toasts
+            .first()
+            .cloned()
+            .expect("failure notice");
+        assert_eq!(queued_id, id);
         assert_eq!(title, "用户名或密码错误");
         assert!(body.contains("403"), "notice must carry the failure reason");
         assert!(body.contains(&app.config.profiles[0].display_name()));
@@ -4096,9 +4160,9 @@ mod tests {
         let mut app = app_with_drives(&["X:"]);
         let id = app.config.profiles[0].id.clone();
         app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
-        app.mount_failure_toast = None;
+        app.mount_failure_toasts.clear();
         app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
-        assert!(app.mount_failure_toast.is_none());
+        assert!(app.mount_failure_toasts.is_empty());
     }
 
     #[test]
@@ -4107,7 +4171,7 @@ mod tests {
         let id = app.config.profiles[0].id.clone();
         // FNOS failed once; the toast was shown and consumed by the UI.
         app.announce_failure(&id, "403".into(), ErrorCategory::Authentication);
-        app.mount_failure_toast = None;
+        app.mount_failure_toasts.clear();
         assert!(app.failures.contains_key(&id));
 
         // Another mount sets refresh_requested. The old code cleared the
@@ -4121,7 +4185,7 @@ mod tests {
             "a failure must survive an unrelated mount's refresh"
         );
         assert!(
-            app.mount_failure_toast.is_none(),
+            app.mount_failure_toasts.is_empty(),
             "the old failure toast must not be replayed"
         );
     }
@@ -4131,9 +4195,13 @@ mod tests {
         let mut app = app_with_drives(&["X:"]);
         let id = app.config.profiles[0].id.clone();
         app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
-        app.mount_failure_toast = None;
+        app.mount_failure_toasts.clear();
         app.announce_failure(&id, "服务器返回 500".into(), ErrorCategory::Network);
-        let (title, body) = app.mount_failure_toast.clone().expect("failure notice");
+        let (_, title, body) = app
+            .mount_failure_toasts
+            .first()
+            .cloned()
+            .expect("failure notice");
         assert_eq!(title, "服务器不可达");
         assert!(body.contains("500"));
     }
@@ -4143,9 +4211,40 @@ mod tests {
         let mut app = app_with_drives(&["X:"]);
         let id = app.config.profiles[0].id.clone();
         app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Other);
-        assert!(app.mount_failure_toast.is_some());
+        assert!(!app.mount_failure_toasts.is_empty());
         render_frame(&mut app);
-        assert!(app.mount_failure_toast.is_none());
+        assert!(app.mount_failure_toasts.is_empty());
+    }
+
+    #[test]
+    fn different_services_queue_independent_failure_toasts() {
+        let mut app = app_with_drives(&["X:", "Y:"]);
+        let ids: Vec<String> = app.config.profiles.iter().map(|p| p.id.clone()).collect();
+        app.announce_failure(
+            &ids[0],
+            "服务器返回 403".into(),
+            ErrorCategory::Authentication,
+        );
+        app.announce_failure(&ids[1], "服务器返回 500".into(), ErrorCategory::Network);
+        // Both failures must survive until render, each with its own service id
+        // so the renderer can give them distinct toast keys and stack them.
+        assert_eq!(app.mount_failure_toasts.len(), 2);
+        assert_eq!(app.mount_failure_toasts[0].0, ids[0]);
+        assert_eq!(app.mount_failure_toasts[1].0, ids[1]);
+    }
+
+    #[test]
+    fn same_reason_after_fresh_mount_attempt_requeues_toast() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        app.mount_failure_toasts.clear();
+        // A new mount click clears the failure record (as mount_service does).
+        // The very same reason must now queue a fresh toast instead of being
+        // swallowed by the de-duplication guard.
+        app.failures.remove(&id);
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        assert_eq!(app.mount_failure_toasts.len(), 1);
     }
 
     #[test]
@@ -4264,5 +4363,83 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// The browser repaints every frame; the time cache must return the same
+    /// text on a hit as a fresh format would produce, and must keep a stable
+    /// fallback for a value that cannot be parsed.
+    #[test]
+    fn time_display_cache_is_stable_across_hits_and_preserves_fallback() {
+        let mut cache = HashMap::new();
+        let raw = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let first = format_time_cached(&mut cache, raw);
+        let second = format_time_cached(&mut cache, raw);
+        assert_eq!(first, second, "a cache hit must match a fresh format");
+        assert_eq!(cache.len(), 1, "one raw value must occupy one cache entry");
+
+        let bad = "not a date";
+        let first_bad = format_time_cached(&mut cache, bad);
+        let second_bad = format_time_cached(&mut cache, bad);
+        assert_eq!(first_bad, bad, "unparseable input falls back to raw text");
+        assert_eq!(first_bad, second_bad, "the fallback must also be stable");
+    }
+
+    /// Directory-first, case-insensitive ordering must survive the switch from
+    /// a per-comparison comparator to a cached key. This locks the visible
+    /// order to the same result the previous implementation produced.
+    #[test]
+    fn cached_key_sort_preserves_directory_first_case_insensitive_order() {
+        fn item(name: &str, is_dir: bool) -> DavItem {
+            DavItem {
+                path: name.into(),
+                name: name.into(),
+                is_dir,
+                size: None,
+                modified: None,
+                content_type: None,
+                etag: None,
+            }
+        }
+        let reference = || -> Vec<String> {
+            let mut items = vec![
+                item("banana", false),
+                item("Zebra", false),
+                item("alpha", true),
+                item("Apple", false),
+                item("Beta", true),
+            ];
+            items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            });
+            items.into_iter().map(|i| i.name).collect::<Vec<_>>()
+        };
+
+        let mut app = ClientApp::new(Config::default());
+        app.items = vec![
+            item("banana", false),
+            item("Zebra", false),
+            item("alpha", true),
+            item("Apple", false),
+            item("Beta", true),
+        ];
+        app.sort = Some(cpui::Sort {
+            column: 0,
+            direction: cpui::SortDirection::Ascending,
+        });
+        app.sort_items();
+        let asc = app.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(asc, reference(), "ascending order must be unchanged");
+
+        app.sort = Some(cpui::Sort {
+            column: 0,
+            direction: cpui::SortDirection::Descending,
+        });
+        app.sort_items();
+        let mut expected = reference();
+        expected.reverse();
+        let desc = app.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        assert_eq!(desc, expected, "descending order must be the full reverse");
     }
 }
