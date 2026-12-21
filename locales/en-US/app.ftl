@@ -53,6 +53,7 @@ status-mount-no-drive = Please assign a drive letter in the configuration first
 status-mount-failed = Failed to mount { $name }: { $error }
 status-mount-no-winfsp = Install WinFsp before mounting a network drive
 status-mounting = Mounting { $name } → { $drive }
+status-mounted = Mounted { $name } → { $drive }
 status-mount-spawn-failed = Failed to start mount: { $error }
 status-unmounted-auto-off = Unmounted and disabled auto-mount: { $name }
 status-unmount-auto-off-failed = Unmounted, but failed to disable auto-mount: { $error }

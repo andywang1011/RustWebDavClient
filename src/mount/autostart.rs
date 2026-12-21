@@ -593,6 +593,7 @@ fn watch_one(id: String, stop: Arc<AtomicBool>, idle: Arc<AtomicBool>, profiles:
                     &t!("notify-path-body", name = &profile.name).to_string(),
                     true,
                     true,
+                    false,
                 );
                 config_blocked = Some(credential_fingerprint(&profile));
                 suspended = true;

@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
 use crate::config::{self, Config, ThemeChoice};
+use crate::message_window::MessageKind;
 use crate::mount::{
     self, CacheUsage,
     status::{self as mount_status, MountState, MountStatus},
@@ -25,7 +26,7 @@ use crate::ui::theme::{BadgeTone, failed_border};
 use crate::ui::widgets::{badge, banner, cache_pill, kv};
 use crate::webdav::{
     AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory,
-    format_chinese_datetime, join, parent,
+    format_chinese_datetime, join, mount_failure_text, parent,
 };
 use crate::worker::{Event, Job, ProbeFailure, Worker};
 
@@ -119,6 +120,67 @@ fn scan_interval(settling: bool) -> Duration {
     } else {
         IDLE_SCAN_INTERVAL
     }
+}
+
+/// The status line to show when a mount finishes. A completed user action is
+/// either the `Starting → Mounted` transition, or a Mounted state observed
+/// while a mount request is still pending on the status bar. The second case
+/// covers a fast mount whose short-lived Starting file was missed by the
+/// scan — common with supervisor-driven auto mounts at the idle cadence. A
+/// first sight on startup with no pending request stays silent.
+fn mount_success_status(
+    previous: Option<MountState>,
+    current: MountState,
+    profile: Option<&ConnectionProfile>,
+    requested: bool,
+) -> Option<String> {
+    if current != MountState::Mounted {
+        return None;
+    }
+    if previous != Some(MountState::Starting) && !requested {
+        return None;
+    }
+    let profile = profile?;
+    Some(
+        t!(
+            "status-mounted",
+            name = &profile.display_name(),
+            drive = &profile.drive
+        )
+        .to_string(),
+    )
+}
+
+/// The status line to show when a mount attempt fails. Mirrors the success
+/// counterpart: only `Starting → Failed` counts as a completed user action,
+/// so a failure already present on startup stays silent and a re-read of a
+/// stable Failed file does not rewrite the status bar. The body reuses the
+/// toast's wording, so the status bar and the notification name the same
+/// failure identically. As with the success case, a pending request also
+/// qualifies: a fast failure whose Starting file the scan missed still gets
+/// reported on the status bar.
+fn mount_failure_status(
+    previous: Option<MountState>,
+    current: MountState,
+    profile: Option<&ConnectionProfile>,
+    error: Option<&str>,
+    requested: bool,
+) -> Option<String> {
+    if current != MountState::Failed {
+        return None;
+    }
+    if previous != Some(MountState::Starting) && !requested {
+        return None;
+    }
+    let profile = profile?;
+    Some(
+        t!(
+            "status-mount-failed",
+            name = &profile.display_name(),
+            error = error.unwrap_or_default()
+        )
+        .to_string(),
+    )
 }
 
 /// Resolve the local folder for a mounted service. The status file owns the
@@ -369,6 +431,21 @@ pub struct ClientApp {
     /// Failed mounts write an error and exit. Keep the last message in memory
     /// so the badge stays informative after the status file is cleaned up.
     failures: HashMap<String, String>,
+    /// A mount failure waiting to be shown as a bottom-right toast. Both the
+    /// title and body come from the shared helper used by the Windows system
+    /// notification, so the two channels word the same failure identically.
+    /// A failure point sets it once and `ui()` consumes it once; a fixed toast
+    /// key makes a following failure rewrite that card instead of stacking.
+    mount_failure_toast: Option<(String, String)>,
+    /// Services whose mount was requested while this window was open and whose
+    /// result has not reached the status bar yet. A fast mount can go from no
+    /// status file straight to a terminal state between two scans, so the
+    /// `Starting → terminal` transition alone is not a reliable trigger. This
+    /// covers both button clicks and turning on auto-mount.
+    mount_result_intents: HashSet<String>,
+    /// Notices left by headless processes while a GUI is running. Drained on
+    /// the scan cadence and shown as toasts without a system notification.
+    gui_notices: Vec<crate::gui_notice::Notice>,
     reachability: HashMap<String, ProbeOutcome>,
     probing: HashSet<String>,
     /// Mounts and unmounts this window started and has not seen finish yet.
@@ -480,6 +557,9 @@ impl ClientApp {
             service_selected: None,
             mount_states: HashMap::new(),
             failures: HashMap::new(),
+            mount_failure_toast: None,
+            mount_result_intents: HashSet::new(),
+            gui_notices: Vec::new(),
             reachability: HashMap::new(),
             probing: HashSet::new(),
             pending_ops: HashMap::new(),
@@ -843,21 +923,25 @@ impl ClientApp {
         let Some(profile) = self.config.find_by_id(id).cloned() else {
             return;
         };
+        let name = profile.display_name();
         if profile.drive.trim().is_empty() {
-            self.status = t!("status-mount-no-drive").to_string();
+            let reason = t!("status-mount-no-drive").to_string();
+            self.status = reason.clone();
+            self.mount_failure_toast =
+                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
             return;
         }
         if let Some(reason) = self.drive_conflict(&profile.drive, Some(id)) {
-            self.status = t!(
-                "status-mount-failed",
-                name = &profile.display_name(),
-                error = &reason
-            )
-            .to_string();
+            self.status = t!("status-mount-failed", name = &name, error = &reason).to_string();
+            self.mount_failure_toast =
+                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
             return;
         }
         if !self.winfsp_available {
-            self.status = t!("status-mount-no-winfsp").to_string();
+            let reason = t!("status-mount-no-winfsp").to_string();
+            self.status = reason.clone();
+            self.mount_failure_toast =
+                Some(mount_failure_text(ErrorCategory::Other, &name, &reason));
             return;
         }
         match mount::spawn_mount(id, &profile.drive) {
@@ -869,12 +953,9 @@ impl ClientApp {
                         until: Instant::now() + MOUNT_PENDING,
                     },
                 );
-                self.status = t!(
-                    "status-mounting",
-                    name = &profile.display_name(),
-                    drive = &profile.drive
-                )
-                .to_string();
+                self.mount_result_intents.insert(id.to_owned());
+                self.status =
+                    t!("status-mounting", name = &name, drive = &profile.drive).to_string();
                 // A previous supervisor may have retired while idle. Clear
                 // that marker and bring it back so this mount is watched too.
                 mount::status::clear_idle();
@@ -882,7 +963,11 @@ impl ClientApp {
                 self.refresh_requested = true;
                 self.settle_until = Some(Instant::now() + SETTLE_REPAINT);
             }
-            Err(error) => self.status = t!("status-mount-spawn-failed", error = &error).to_string(),
+            Err(error) => {
+                self.status = t!("status-mount-spawn-failed", error = &error).to_string();
+                self.mount_failure_toast =
+                    Some(mount_failure_text(ErrorCategory::Other, &name, &error));
+            }
         }
     }
 
@@ -1186,6 +1271,23 @@ impl ClientApp {
             .collect()
     }
 
+    /// Record a service's mount failure and queue a toast only when the
+    /// failure is new or its reason changed. A repeated scan of the same
+    /// failure stays silent, so the notification is not re-announced every
+    /// second. The UI consumes the queued text once under a fixed key.
+    fn announce_failure(&mut self, id: &str, error: String, category: ErrorCategory) {
+        let changed = self.failures.get(id) != Some(&error);
+        self.failures.insert(id.to_owned(), error.clone());
+        if changed {
+            let name = self
+                .config
+                .find_by_id(id)
+                .map(|profile| profile.display_name())
+                .unwrap_or_else(|| id.to_owned());
+            self.mount_failure_toast = Some(mount_failure_text(category, &name, &error));
+        }
+    }
+
     /// Scan status files once. Stale files are deleted here (GUI is the only
     /// reader that performs cleanup), and the live records are cached for the
     /// next frame's badges.
@@ -1208,14 +1310,52 @@ impl ClientApp {
         // Every id that drops out of the live set is a mount process that has
         // just exited. That is the moment its spool can be swept: while the
         // process lived, a sweep could race with a buffer it was still using.
-        let previous: HashSet<String> = self.mount_states.keys().cloned().collect();
+        let previous: HashMap<String, MountState> = self
+            .mount_states
+            .iter()
+            .map(|(id, status)| (id.clone(), status.state))
+            .collect();
         self.mount_states = live
             .into_iter()
             .map(|status| (status.profile_id.clone(), status))
             .collect();
         let now: HashSet<String> = self.mount_states.keys().cloned().collect();
+        // Resolve the status line for every finished mount. A terminal state
+        // is reported once: on a `Starting → terminal` transition, or when a
+        // mount this window requested reaches a terminal state directly (a
+        // fast mount whose Starting file the scan never saw). Without either
+        // signal, a first sight on startup stays silent and a stable re-read
+        // never rewrites the bar. `requested` is set
+        // when this window asked for the mount (button or auto-mount toggle),
+        // which also covers a fast mount whose Starting file was never seen.
+        let mut resolved: Vec<String> = Vec::new();
+        for (id, status) in &self.mount_states {
+            let prior = previous.get(id).copied();
+            let profile = self.config.find_by_id(id);
+            let requested = self.mount_result_intents.contains(id);
+            let line =
+                mount_success_status(prior, status.state, profile, requested).or_else(|| {
+                    mount_failure_status(
+                        prior,
+                        status.state,
+                        profile,
+                        status.error.as_deref(),
+                        requested,
+                    )
+                });
+            if line.is_some() {
+                // A terminal result was reported; this intent is now spent.
+                resolved.push(id.clone());
+            }
+            if let Some(line) = line {
+                self.status = line;
+            }
+        }
+        for id in resolved {
+            self.mount_result_intents.remove(&id);
+        }
         let mut swept = false;
-        for id in previous.difference(&now) {
+        for id in previous.keys().filter(|id| !now.contains(*id)) {
             if let Some(profile) = self.config.find_by_id(id) {
                 crate::mount::sweep_after_unmount(profile);
                 swept = true;
@@ -1226,18 +1366,30 @@ impl ClientApp {
             // showing it for another five seconds.
             self.scan_cache_usage();
         }
+        // Collect first: `announce_failure` borrows all of `self`, which the
+        // loop over `mount_states` cannot hold at the same time.
+        let mut failed: Vec<(String, String, ErrorCategory)> = Vec::new();
+        let mut recovered: Vec<String> = Vec::new();
         for (id, status) in &self.mount_states {
             if status.state == MountState::Failed {
-                self.failures.insert(
-                    id.clone(),
-                    status
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| t!("badge-unknown-error").to_string()),
-                );
+                let error = status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| t!("badge-unknown-error").to_string());
+                let category = status.category.unwrap_or(ErrorCategory::Other);
+                failed.push((id.clone(), error, category));
             } else {
-                self.failures.remove(id);
+                recovered.push(id.clone());
             }
+        }
+        // Only a state that is genuinely back to non-Failed clears a record.
+        // A service whose status file was swept keeps its failure record so
+        // the badge stays informative (see build_rows).
+        for id in recovered {
+            self.failures.remove(&id);
+        }
+        for (id, error, category) in failed {
+            self.announce_failure(&id, error, category);
         }
         self.last_scan = Some(Instant::now());
     }
@@ -1276,6 +1428,7 @@ impl ClientApp {
             self.poll_mounts();
             // Runs on the scan cadence, not every frame: it reads queue files.
             self.apply_deferred_cache_modes();
+            self.gui_notices.extend(crate::gui_notice::drain());
         }
         if self
             .last_usage_scan
@@ -2303,9 +2456,21 @@ impl ClientApp {
                                     .to_string();
                                 any_toggle_changed = true;
                                 any_toggle_enabled |= toggles[i];
-                                if !toggles[i] {
+                                if toggles[i] {
+                                    // Enabling will make the supervisor mount
+                                    // this service. Track the outcome so the
+                                    // status bar reports it even if the scan
+                                    // never sees the Starting state. A service
+                                    // that already has a status file is left
+                                    // alone: that is a previous result, not
+                                    // the outcome of this toggle.
+                                    if !self.mount_states.contains_key(&service.id) {
+                                        self.mount_result_intents.insert(service.id.clone());
+                                    }
+                                } else {
                                     self.reachability.remove(&service.id);
                                     self.probing.remove(&service.id);
+                                    self.mount_result_intents.remove(&service.id);
                                 }
                             }
                             Err(error) => {
@@ -3228,6 +3393,7 @@ impl App for ClientApp {
                 }
             }
             self.poll_mounts();
+            self.gui_notices.extend(crate::gui_notice::drain());
             self.ensure_supervisor();
             self.refresh_probes();
             // One-shot update check. Failures stay in the log; the user is
@@ -3241,9 +3407,11 @@ impl App for ClientApp {
         }
         if self.refresh_requested {
             self.refresh_requested = false;
-            // A manual refresh dismisses errors whose status file has gone;
-            // still-live failures are reloaded from disk by poll_mounts().
-            self.failures.clear();
+            // A refresh must not blanket-clear `failures`: poll_mounts() would
+            // then re-announce a still-failing service as a brand-new failure,
+            // replaying its old toast after an unrelated mount. poll_mounts()
+            // already drops records only for services that genuinely recovered,
+            // so the still-failing records stay put and suppress a replay.
             self.poll_mounts();
             self.refresh_probes();
         }
@@ -3269,6 +3437,31 @@ impl App for ClientApp {
             View::Browser => self.browser_view(ui),
         }
         self.dialogs(ui);
+
+        // A mount failure is announced as a bottom-right toast. The title and
+        // body are the same pair the Windows system notification uses, so the
+        // two channels word one failure identically. A fixed key makes a later
+        // failure rewrite this card instead of stacking another one.
+        if let Some((title, body)) = self.mount_failure_toast.take() {
+            ui.toast(title)
+                .warning()
+                .description(body)
+                .key("mount-failure");
+        }
+
+        // Headless helpers leave notices here instead of pushing a Windows
+        // notification while this window is open. Show each as a toast in the
+        // same bottom-right stack; the key is unique so two events never
+        // rewrite one another.
+        for notice in std::mem::take(&mut self.gui_notices) {
+            let toast = ui.toast(notice.title).description(notice.body);
+            match notice.kind {
+                MessageKind::Info => toast.primary(),
+                MessageKind::Warning => toast.warning(),
+                MessageKind::Error => toast.danger(),
+            }
+            .key(("gui-notice", notice.id));
+        }
 
         // A mount/unmount runs in a child process that writes its status file
         // asynchronously, and cpui only redraws on an event. Keep requesting
@@ -3364,8 +3557,8 @@ mod tests {
 
     use super::{
         ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, ServiceRow,
-        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, is_settling, mounted_drive_path,
-        probe_targets, scan_interval,
+        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, is_settling, mount_failure_status,
+        mount_success_status, mounted_drive_path, probe_targets, scan_interval,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
@@ -3884,5 +4077,192 @@ mod tests {
             + &"服务器返回了非常详细的说明信息，用于验证状态栏能够容纳长文本。".repeat(12);
         render_frame(&mut app);
         assert!(app.status.chars().count() > 200);
+    }
+
+    #[test]
+    fn new_mount_failure_queues_toast_reason() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        let (title, body) = app.mount_failure_toast.clone().expect("failure notice");
+        assert_eq!(title, "用户名或密码错误");
+        assert!(body.contains("403"), "notice must carry the failure reason");
+        assert!(body.contains(&app.config.profiles[0].display_name()));
+        assert!(app.failures.contains_key(&id));
+    }
+
+    #[test]
+    fn repeated_same_failure_does_not_requeue_toast() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        app.mount_failure_toast = None;
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        assert!(app.mount_failure_toast.is_none());
+    }
+
+    #[test]
+    fn refresh_does_not_replay_still_failing_toast() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        // FNOS failed once; the toast was shown and consumed by the UI.
+        app.announce_failure(&id, "403".into(), ErrorCategory::Authentication);
+        app.mount_failure_toast = None;
+        assert!(app.failures.contains_key(&id));
+
+        // Another mount sets refresh_requested. The old code cleared the
+        // whole `failures` map here, so poll_mounts re-announced this still
+        // failing service as brand new and replayed its toast.
+        app.refresh_requested = true;
+        render_frame(&mut app);
+
+        assert!(
+            app.failures.contains_key(&id),
+            "a failure must survive an unrelated mount's refresh"
+        );
+        assert!(
+            app.mount_failure_toast.is_none(),
+            "the old failure toast must not be replayed"
+        );
+    }
+
+    #[test]
+    fn changed_failure_reason_requeues_toast() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Authentication);
+        app.mount_failure_toast = None;
+        app.announce_failure(&id, "服务器返回 500".into(), ErrorCategory::Network);
+        let (title, body) = app.mount_failure_toast.clone().expect("failure notice");
+        assert_eq!(title, "服务器不可达");
+        assert!(body.contains("500"));
+    }
+
+    #[test]
+    fn failure_toast_is_consumed_by_render() {
+        let mut app = app_with_drives(&["X:"]);
+        let id = app.config.profiles[0].id.clone();
+        app.announce_failure(&id, "服务器返回 403".into(), ErrorCategory::Other);
+        assert!(app.mount_failure_toast.is_some());
+        render_frame(&mut app);
+        assert!(app.mount_failure_toast.is_none());
+    }
+
+    #[test]
+    fn starting_to_mounted_writes_success_status() {
+        crate::i18n::install();
+        let app = app_with_drives(&["X:"]);
+        let profile = &app.config.profiles[0];
+        let line = mount_success_status(
+            Some(MountState::Starting),
+            MountState::Mounted,
+            Some(profile),
+            false,
+        )
+        .expect("a completed mount must produce a success line");
+        assert_eq!(
+            line,
+            t!(
+                "status-mounted",
+                name = &profile.display_name(),
+                drive = "X:"
+            )
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn stable_or_first_seen_mount_stays_silent() {
+        crate::i18n::install();
+        let app = app_with_drives(&["X:"]);
+        let profile = &app.config.profiles[0];
+        // First sight on startup: no prior state, so no success line.
+        assert!(mount_success_status(None, MountState::Mounted, Some(profile), false).is_none());
+        // Already mounted and re-read: no rewrite of the status bar.
+        assert!(
+            mount_success_status(
+                Some(MountState::Mounted),
+                MountState::Mounted,
+                Some(profile),
+                false
+            )
+            .is_none()
+        );
+        // A failed mount reaching Mounted via a fresh start is still Starting
+        // first, so a direct Failed → Mounted read is not announced here.
+        assert!(
+            mount_success_status(
+                Some(MountState::Failed),
+                MountState::Mounted,
+                Some(profile),
+                false
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn requested_fast_mount_reports_terminal_state() {
+        crate::i18n::install();
+        let app = app_with_drives(&["X:"]);
+        let profile = &app.config.profiles[0];
+        // A fast mount can go from no status file to a terminal file between
+        // two scans. With a pending request the result is still reported.
+        assert!(
+            mount_success_status(None, MountState::Mounted, Some(profile), true).is_some(),
+            "a requested mount reaching Mounted must report success"
+        );
+        assert!(
+            mount_failure_status(None, MountState::Failed, Some(profile), Some("401"), true)
+                .is_some(),
+            "a requested mount reaching Failed must report the failure"
+        );
+    }
+
+    #[test]
+    fn starting_to_failed_writes_failure_status() {
+        crate::i18n::install();
+        let app = app_with_drives(&["X:"]);
+        let profile = &app.config.profiles[0];
+        let line = mount_failure_status(
+            Some(MountState::Starting),
+            MountState::Failed,
+            Some(profile),
+            Some("服务器返回 403"),
+            false,
+        )
+        .expect("a failed mount must produce a failure line");
+        assert_eq!(
+            line,
+            t!(
+                "status-mount-failed",
+                name = &profile.display_name(),
+                error = "服务器返回 403"
+            )
+            .to_string()
+        );
+        assert!(line.contains("403"), "failure line must carry the reason");
+    }
+
+    #[test]
+    fn stable_or_first_seen_failure_stays_silent() {
+        crate::i18n::install();
+        let app = app_with_drives(&["X:"]);
+        let profile = &app.config.profiles[0];
+        // First sight on startup: no prior state, so no status rewrite.
+        assert!(
+            mount_failure_status(None, MountState::Failed, Some(profile), None, false).is_none()
+        );
+        // Already failed and re-read: no rewrite of the status bar.
+        assert!(
+            mount_failure_status(
+                Some(MountState::Failed),
+                MountState::Failed,
+                Some(profile),
+                None,
+                false
+            )
+            .is_none()
+        );
     }
 }

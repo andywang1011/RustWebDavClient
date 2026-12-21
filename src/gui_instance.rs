@@ -26,6 +26,7 @@ mod os {
             initial_owner: i32,
             name: *const u16,
         ) -> *mut c_void;
+        fn OpenMutexW(desired_access: u32, inherit_handle: i32, name: *const u16) -> *mut c_void;
         fn GetLastError() -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
@@ -56,6 +57,28 @@ mod os {
             let _ = CloseHandle(handle);
         }
     }
+
+    /// Open the existing named mutex without owning it. A successful open
+    /// means a GUI holds the single-instance lock; a missing mutex means no
+    /// GUI is running. Unlike `acquire`, this never claims the lock, so a
+    /// helper process can ask without affecting the GUI's ownership.
+    pub fn is_running() -> bool {
+        let name: Vec<u16> = std::ffi::OsStr::new(super::MUTEX_NAME)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            // SYNCHRONIZE is the only right OpenMutexW needs to identify the
+            // object; MAXIMUM_ALLOWED would fail under a restricted token.
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            let handle = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+            if handle.is_null() {
+                return false;
+            }
+            CloseHandle(handle);
+            true
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -69,6 +92,11 @@ mod os {
     }
 
     pub fn release(_handle: Handle) {}
+
+    /// No Win32 mutex exists off Windows, so no GUI can be detected.
+    pub fn is_running() -> bool {
+        false
+    }
 }
 
 /// RAII guard held for the whole lifetime of the GUI. Dropping it (including
@@ -82,6 +110,12 @@ impl Guard {
     pub fn acquire() -> Option<Self> {
         let handle = os::acquire()?;
         Some(Self { handle })
+    }
+
+    /// True while another process holds the GUI's single-instance mutex.
+    /// This is a read-only probe: it does not claim or release the lock.
+    pub fn is_running() -> bool {
+        os::is_running()
     }
 }
 

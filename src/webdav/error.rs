@@ -85,6 +85,28 @@ impl ErrorCategory {
     }
 }
 
+/// A precise title for a failed mount, derived from the structured category
+/// rather than from localised message text. Reused by the Windows system
+/// notification and the in-app toast so both channels name the same cause.
+pub fn mount_failure_title(category: ErrorCategory) -> String {
+    match category {
+        ErrorCategory::Authentication => t!("badge-auth-failed").to_string(),
+        ErrorCategory::Network => t!("badge-network-failed").to_string(),
+        ErrorCategory::Other => t!("title-mount-failed").to_string(),
+    }
+}
+
+/// The title and body shared by every mount-failure notification. The title
+/// carries the failure category and the body always names the service and the
+/// concrete reason, so the system notification and the in-app toast read
+/// identically for the same failure.
+pub fn mount_failure_text(category: ErrorCategory, name: &str, error: &str) -> (String, String) {
+    (
+        mount_failure_title(category),
+        t!("status-mount-failed", name = name, error = error).to_string(),
+    )
+}
+
 impl DavError {
     pub fn category(&self) -> ErrorCategory {
         match self {

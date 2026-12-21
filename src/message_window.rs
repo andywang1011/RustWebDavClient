@@ -10,9 +10,10 @@
 //! and radius come from the same theme, so it reads as part of the same app.
 
 use cpui::{App, Appearance, Options, Ui, t};
+use serde::{Deserialize, Serialize};
 
 /// Which presentation to use for the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageKind {
     Info,
     Error,

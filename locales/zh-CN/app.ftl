@@ -53,6 +53,7 @@ status-mount-no-drive = 请先在配置中指定盘符
 status-mount-failed = 无法挂载 { $name }：{ $error }
 status-mount-no-winfsp = 请先安装 WinFsp，网络磁盘挂载不可用
 status-mounting = 正在挂载 { $name } → { $drive }
+status-mounted = 已挂载 { $name } → { $drive }
 status-mount-spawn-failed = 启动挂载失败：{ $error }
 status-unmounted-auto-off = 已卸载并关闭自动挂载：{ $name }
 status-unmount-auto-off-failed = 已卸载，但关闭自动挂载失败：{ $error }

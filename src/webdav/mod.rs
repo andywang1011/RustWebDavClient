@@ -12,7 +12,7 @@ mod path;
 mod xml;
 
 pub use client::DavClient;
-pub use error::{DavError, ErrorCategory};
+pub use error::{DavError, ErrorCategory, mount_failure_text};
 pub use model::{AuthKind, CacheMode, ConnectionProfile, DavItem};
 pub use path::{join, parent};
 

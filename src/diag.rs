@@ -18,6 +18,35 @@ use cpui_notify::{Notification, Notifications, Waker};
 use std::os::windows::process::CommandExt;
 
 use crate::logging::{self, TAG_APP, TAG_AUTOSTART};
+use crate::message_window::MessageKind;
+
+/// Which channel carries a diagnostic to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// Leave a note for the running GUI to show as a toast.
+    GuiQueue,
+    /// Post a Windows system notification from a detached child.
+    SystemToast,
+    /// The GUI already shows this event; do not notify again.
+    Skip,
+}
+
+/// Pick the channel for one diagnostic. Every notification path goes through
+/// this function, so the GUI-versus-headless decision lives in one place.
+///
+/// A running GUI receives in-app notices. An event the GUI already presents
+/// through its own state (a failed mount read from the status file) is skipped
+/// there to avoid a duplicate; with no GUI, that event still needs a system
+/// notification because nothing else can show it.
+pub fn choose_channel(gui_running: bool, gui_has_own_channel: bool) -> Channel {
+    if !gui_running {
+        Channel::SystemToast
+    } else if gui_has_own_channel {
+        Channel::Skip
+    } else {
+        Channel::GuiQueue
+    }
+}
 
 /// Severity of a diagnostic, used as the log prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,22 +86,48 @@ fn format_log_line(level: Level, title: &str, message: &str) -> String {
     }
 }
 
-/// Unified diagnostic outlet: `log` writes the shared APP log, `notify` posts a
-/// Windows system notification from a detached child. The two switches are
+/// Unified diagnostic outlet: `log` writes the shared APP log, `notify` routes
+/// a user-visible message through `choose_channel`. The two switches are
 /// independent, so a caller can log only, notify only, or do both.
-pub fn report(level: Level, title: &str, message: &str, log: bool, notify: bool) {
+///
+/// `gui_has_own_channel` marks failures the GUI already presents from its own
+/// state (status files), which are skipped while a GUI runs.
+pub fn report(
+    level: Level,
+    title: &str,
+    message: &str,
+    log: bool,
+    notify: bool,
+    gui_has_own_channel: bool,
+) {
     if log {
         logging::append(TAG_APP, &format_log_line(level, title, message));
     }
     if notify {
-        spawn_notification(level.kind(), title, message);
+        let channel = choose_channel(
+            crate::gui_instance::Guard::is_running(),
+            gui_has_own_channel,
+        );
+        match channel {
+            Channel::GuiQueue => {
+                if let Err(error) =
+                    crate::gui_notice::post(MessageKind::parse(level.kind()), title, message)
+                {
+                    log_info(&format!(
+                        "NOTICE queue failed: {error}; title=[{title}] message=[{message}]"
+                    ));
+                }
+            }
+            Channel::SystemToast => spawn_notification(level.kind(), title, message),
+            Channel::Skip => {}
+        }
     }
 }
 
 /// Append an informational line to today's unified log.
 /// Failures are deliberately ignored: logging must never break startup.
 pub fn log_info(message: &str) {
-    report(Level::Info, "", message, true, false);
+    report(Level::Info, "", message, true, false, false);
 }
 
 /// Append one autostart event to today's unified log.
@@ -85,18 +140,18 @@ pub fn log_line(json: &str) {
 /// Log and show an informational result (used by `--install-task` /
 /// `--uninstall-task`, where the user needs to see success as well as failure).
 pub fn show_info(title: &str, message: &str) {
-    report(Level::Info, title, message, true, true);
+    report(Level::Info, title, message, true, true, false);
 }
 
 /// Log and show a fatal error. The notification is posted by a detached child
 /// so the user can read it after the calling process exits.
 pub fn show_error(title: &str, message: &str) {
-    report(Level::Error, title, message, true, true);
+    report(Level::Error, title, message, true, true, false);
 }
 
 /// Log and show a warning with the same detached notification child.
 pub fn show_warning(title: &str, message: &str) {
-    report(Level::Warning, title, message, true, true);
+    report(Level::Warning, title, message, true, true, false);
 }
 
 /// Show a message as a Windows system notification from a windowless process.
@@ -153,7 +208,29 @@ fn notify_command_args<'a>(kind: &'a str, title: &'a str, message: &'a str) -> [
 
 #[cfg(test)]
 mod tests {
-    use super::{Level, format_log_line, notify_command_args};
+    use super::{Channel, Level, choose_channel, format_log_line, notify_command_args};
+
+    #[test]
+    fn no_gui_always_uses_system_notification() {
+        // Without a GUI there is no window to render a toast, so every
+        // diagnostic must reach the user through the system channel.
+        assert_eq!(choose_channel(false, false), Channel::SystemToast);
+        assert_eq!(choose_channel(false, true), Channel::SystemToast);
+    }
+
+    #[test]
+    fn gui_without_own_channel_queues_a_notice() {
+        // Headless helpers such as write-back have no GUI representation;
+        // a running GUI must turn their message into a toast.
+        assert_eq!(choose_channel(true, false), Channel::GuiQueue);
+    }
+
+    #[test]
+    fn gui_with_own_channel_skips_duplicate() {
+        // A failed mount already produces a toast from its status file, so
+        // the child must not push a second notification while a GUI runs.
+        assert_eq!(choose_channel(true, true), Channel::Skip);
+    }
 
     #[test]
     fn notify_args_keep_message_verbatim() {

@@ -13,6 +13,7 @@ mod config;
 mod crypto;
 mod diag;
 mod gui_instance;
+mod gui_notice;
 mod i18n;
 mod logging;
 mod message_window;
@@ -26,7 +27,8 @@ mod worker;
 use cpui::{Bitmap, Options, t};
 
 use crate::app::ClientApp;
-use crate::webdav::ErrorCategory;
+use crate::diag::Level;
+use crate::webdav::{ErrorCategory, mount_failure_text};
 
 fn main() {
     // Every user-facing string comes from the Fluent catalog. Install it
@@ -97,19 +99,22 @@ fn main() {
             );
             std::process::exit(1);
         }
+        let name = profile.display_name();
         let Some(_mount_guard) = mount::mount_instance::Guard::acquire(&profile_id) else {
-            diag::show_error(
-                &mount_error_title(ErrorCategory::Other),
+            let (title, body) = mount_failure_text(
+                ErrorCategory::Other,
+                &name,
                 &t!("cli-mount-already-running").to_string(),
             );
+            diag::show_error(&title, &body);
             std::process::exit(1);
         };
         if let Err(failure) = mount::run_mount(&profile_id, &profile, &request.drive) {
-            let title = mount_error_title(failure.category);
-            diag::show_error(
-                &title,
-                &t!("cli-mount-failed", error = &failure.message).to_string(),
-            );
+            let (title, body) = mount_failure_text(failure.category, &name, &failure.message);
+            // A running GUI already shows this failure as a toast from the
+            // status file the child just wrote. Only unauthenticated failures
+            // need a separate channel, so the shared router can skip them.
+            diag::report(Level::Error, &title, &body, true, true, true);
             std::process::exit(1);
         }
         return;
@@ -123,22 +128,19 @@ fn main() {
         return;
     };
     if let Err(error) = run_gui() {
-        diag::show_error(
+        // The GUI never came up, so there is no window to render a queued
+        // toast. Release the guard and force a system notification; this is
+        // the one error that must bypass the shared routing decision.
+        drop(_gui_guard);
+        diag::report(
+            Level::Error,
             "RustWebDavClient",
             &t!("cli-gui-start-failed", error = &error.to_string()).to_string(),
+            true,
+            true,
+            false,
         );
         std::process::exit(1);
-    }
-}
-
-/// A precise title for a mount failure, derived from the structured category
-/// carried by the backend. Parsing localised text here would make the title
-/// change with the UI language and misclassify translated errors.
-fn mount_error_title(category: ErrorCategory) -> String {
-    match category {
-        ErrorCategory::Authentication => t!("badge-auth-failed").to_string(),
-        ErrorCategory::Network => t!("badge-network-failed").to_string(),
-        ErrorCategory::Other => t!("title-mount-failed").to_string(),
     }
 }
 
@@ -211,7 +213,7 @@ fn run_gui() -> Result<(), cpui::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MountArgs, autostart_requested, mount_args, mount_error_title, notify_args};
+    use super::{MountArgs, autostart_requested, mount_args, mount_failure_text, notify_args};
     use crate::{message_window::MessageKind, task, webdav::ErrorCategory};
 
     #[test]
@@ -266,12 +268,19 @@ mod tests {
     #[test]
     fn mount_error_title_names_auth_and_network_failures() {
         crate::i18n::install();
-        assert_eq!(
-            mount_error_title(ErrorCategory::Authentication),
-            "用户名或密码错误"
-        );
-        assert_eq!(mount_error_title(ErrorCategory::Network), "服务器不可达");
-        assert_eq!(mount_error_title(ErrorCategory::Other), "挂载失败");
+        let title = |category| mount_failure_text(category, "X", "e").0;
+        assert_eq!(title(ErrorCategory::Authentication), "用户名或密码错误");
+        assert_eq!(title(ErrorCategory::Network), "服务器不可达");
+        assert_eq!(title(ErrorCategory::Other), "挂载失败");
+    }
+
+    #[test]
+    fn mount_failure_text_pairs_category_title_with_named_body() {
+        crate::i18n::install();
+        let (title, body) =
+            mount_failure_text(ErrorCategory::Authentication, "DSM", "服务器返回 401");
+        assert_eq!(title, "用户名或密码错误");
+        assert_eq!(body, "无法挂载 DSM：服务器返回 401");
     }
 
     #[test]
