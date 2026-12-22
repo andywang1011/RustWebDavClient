@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{
-    Align, App, FileDialog, IconName, Shortcut, Sort, SortDirection, Style, TableColumn, Ui, t,
+    Align, App, FileDialog, IconName, Scrollbar, Shortcut, Sort, SortDirection, Style, TableColumn,
+    Ui, t,
 };
 use cpui_notify::{Notification, Notifications};
 use url::Url;
@@ -25,7 +26,7 @@ use crate::task;
 use crate::ui::theme::{BadgeTone, failed_border};
 use crate::ui::widgets::{badge, banner, cache_pill, kv};
 use crate::webdav::{
-    AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory,
+    AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory, WebDavVendor,
     format_chinese_datetime, join, mount_failure_text, parent,
 };
 use crate::worker::{Event, Job, ProbeFailure, Worker};
@@ -40,6 +41,76 @@ const SETTLE_REPAINT: Duration = Duration::from_secs(6);
 const SETTLE_SCAN_INTERVAL: Duration = Duration::from_millis(200);
 /// Normal idle scan interval.
 const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Preset choices for the global spool reclamation policy; zero means no limit.
+const CACHE_AGE_CHOICES: [(&str, u64); 5] = [
+    ("cache-age-1h", 3600),
+    ("cache-age-6h", 6 * 3600),
+    ("cache-age-24h", 24 * 3600),
+    ("cache-age-7d", 7 * 24 * 3600),
+    ("cache-age-never", 0),
+];
+const CACHE_SIZE_CHOICES: [(&str, u64); 6] = [
+    ("cache-size-256m", 256),
+    ("cache-size-512m", 512),
+    ("cache-size-1g", 1024),
+    ("cache-size-4g", 4096),
+    ("cache-size-16g", 16384),
+    ("cache-size-never", 0),
+];
+const CACHE_POLL_CHOICES: [(&str, u64); 4] = [
+    ("cache-poll-1m", 60),
+    ("cache-poll-5m", 300),
+    ("cache-poll-15m", 900),
+    ("cache-poll-60m", 3600),
+];
+
+/// Key shared by the drive button and its bottom drawer.
+const DRIVE_PICKER_KEY: &str = "drive-picker";
+
+/// Key shared by the advanced settings button and its bottom drawer.
+const ADVANCED_SETTINGS_KEY: &str = "advanced-settings";
+
+/// Sections of the advanced settings drawer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdvancedTab {
+    Cache,
+    Headers,
+    Cleanup,
+}
+
+/// Why a form URL cannot be persisted yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveUrlError {
+    Empty,
+    Incomplete,
+    MissingTrailingSlash,
+}
+
+/// Check that the edited address is a complete http(s) WebDAV collection URL.
+fn validate_save_url(input: &str) -> Result<(), SaveUrlError> {
+    let url = input.trim();
+    if url.is_empty() {
+        return Err(SaveUrlError::Empty);
+    }
+    let parsed = Url::parse(url).map_err(|_| SaveUrlError::Incomplete)?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(SaveUrlError::Incomplete);
+    }
+    if !url.ends_with('/') {
+        return Err(SaveUrlError::MissingTrailingSlash);
+    }
+    Ok(())
+}
+
+fn nearest_choice(choices: &[(&str, u64)], value: u64) -> usize {
+    choices
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (_, candidate))| candidate.abs_diff(value))
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
 
 /// How long the mount button keeps its spinner without a status file.
 ///
@@ -438,6 +509,10 @@ pub struct ClientApp {
     /// each toast by service id, so simultaneous failures keep separate cards
     /// instead of the last one overwriting the rest.
     mount_failure_toasts: Vec<(String, String, String)>,
+    /// Form validation errors waiting to be shown as bottom-right toasts.
+    form_toasts: Vec<(String, String)>,
+    /// URL snapshot of a pre-save reachability check still in flight.
+    saving_probe: Option<String>,
     /// Services whose mount was requested while this window was open and whose
     /// result has not reached the status bar yet. A fast mount can go from no
     /// status file straight to a terminal state between two scans, so the
@@ -454,6 +529,12 @@ pub struct ClientApp {
     /// Staged size per service, refreshed on a slow tick for the cards and the
     /// edit form.
     cache_usage: HashMap<String, CacheUsage>,
+    /// Selected indices for the global spool reclamation presets.
+    cache_age_choice: usize,
+    cache_size_choice: usize,
+    cache_poll_choice: usize,
+    /// Active section of the advanced settings drawer.
+    advanced_tab: AdvancedTab,
     /// Distance from the card's content right edge back to the left edge of a
     /// delete button, measured on the previous frame. While a card shows its
     /// refresh button, that button is laid out in a slot exactly this wide at
@@ -555,6 +636,10 @@ impl ClientApp {
             });
         let winfsp_available = crate::mount::winfsp_install::is_installed();
         let winfsp_prompt = !winfsp_available && !config.winfsp_install_declined;
+        let cache_age_choice = nearest_choice(&CACHE_AGE_CHOICES, config.cache_max_age_secs);
+        let cache_size_choice = nearest_choice(&CACHE_SIZE_CHOICES, config.cache_max_size_mib);
+        let cache_poll_choice =
+            nearest_choice(&CACHE_POLL_CHOICES, config.cache_poll_interval_secs);
         Self {
             config,
             worker: None,
@@ -564,12 +649,18 @@ impl ClientApp {
             mount_states: HashMap::new(),
             failures: HashMap::new(),
             mount_failure_toasts: Vec::new(),
+            form_toasts: Vec::new(),
+            saving_probe: None,
             mount_result_intents: HashSet::new(),
             gui_notices: Vec::new(),
             reachability: HashMap::new(),
             probing: HashSet::new(),
             pending_ops: HashMap::new(),
             cache_usage: HashMap::new(),
+            cache_age_choice,
+            cache_size_choice,
+            cache_poll_choice,
+            advanced_tab: AdvancedTab::Cache,
             delete_rail: None,
             last_usage_scan: None,
             last_scan: None,
@@ -1218,6 +1309,48 @@ impl ClientApp {
         profile.auto_mount && !profile.drive.trim().is_empty() && !was_mounted
     }
 
+    /// Validate the edit form before persisting it. Structural URL checks fail
+    /// immediately with a toast; reachability runs on the worker thread so a
+    /// dead server never freezes the GUI.
+    fn submit_save(&mut self) -> bool {
+        if self.saving_probe.is_some() {
+            return false;
+        }
+        let url = self.form.url.trim().to_owned();
+        if let Err(error) = validate_save_url(&url) {
+            let (title, description) = match error {
+                SaveUrlError::Empty => ("form-toast-url-empty", "form-toast-url-empty-desc"),
+                SaveUrlError::Incomplete => (
+                    "form-toast-url-incomplete",
+                    "form-toast-url-incomplete-desc",
+                ),
+                SaveUrlError::MissingTrailingSlash => {
+                    ("form-toast-url-slash", "form-toast-url-slash-desc")
+                }
+            };
+            self.form_toasts
+                .push((t!(title).to_string(), t!(description).to_string()));
+            return false;
+        }
+        if self.worker.is_none() {
+            self.report_worker_submit_failure();
+            return false;
+        }
+        self.saving_probe = Some(url);
+        self.status = t!("status-checking-url").to_string();
+        if let Some(worker) = &mut self.worker
+            && worker
+                .submit(Job::ValidateSave {
+                    profile: self.form.clone(),
+                })
+                .is_err()
+        {
+            self.saving_probe = None;
+            self.report_worker_submit_failure();
+        }
+        false
+    }
+
     fn save_service(&mut self) -> bool {
         let id = self.form.id.clone();
         let old_drive = self
@@ -1374,7 +1507,7 @@ impl ClientApp {
         let mut swept = false;
         for id in previous.keys().filter(|id| !now.contains(*id)) {
             if let Some(profile) = self.config.find_by_id(id) {
-                crate::mount::sweep_after_unmount(profile);
+                crate::mount::sweep_after_unmount(profile, &self.config.cache_policy());
                 swept = true;
             }
         }
@@ -1800,6 +1933,30 @@ impl ClientApp {
                             .insert(id, ProbeOutcome::from_result(&result));
                     } else {
                         self.reachability.remove(&id);
+                    }
+                }
+                Event::SaveValidated { result } => {
+                    let submitted = self.saving_probe.take();
+                    let still_on_same_form = submitted
+                        .as_deref()
+                        .is_some_and(|url| self.view == View::Edit && self.form.url.trim() == url);
+                    if !still_on_same_form {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            if self.save_service() {
+                                self.back_to_services();
+                            }
+                        }
+                        Err(failure) => {
+                            self.status = t!("form-toast-url-unreachable").to_string();
+                            self.form_toasts.push((
+                                t!("form-toast-url-unreachable").to_string(),
+                                t!("form-toast-url-unreachable-desc", error = &failure.error)
+                                    .to_string(),
+                            ));
+                        }
                     }
                 }
                 Event::UpdateChecked { result } => {
@@ -2618,11 +2775,19 @@ impl ClientApp {
         }
     }
 
-    /// Configuration form: title, one card with two columns of fields, and the
-    /// actions last.
+    /// Persist an immediate change to the global spool cleanup policy.
+    fn persist_cache_policy(&mut self) {
+        if let Err(error) = config::save(&self.config) {
+            self.status = t!("status-save-failed", error = &error.to_string()).to_string();
+        }
+    }
+
+    /// Configuration form: a single scrollable card with a two-column field
+    /// grid, a divider, and one action row (Advanced on the left; Cancel and
+    /// Save on the right).
     fn edit_view(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        ui.column().fill().p(24).gap(20).children(|ui| {
+        ui.column().fill().p(24).gap(16).children(|ui| {
             ui.text(if self.profile_index == usize::MAX {
                 t!("form-title-add")
             } else {
@@ -2631,155 +2796,324 @@ impl ClientApp {
             .text_size(theme.font_size_title)
             .font_semibold();
 
-            ui.container(
-                Style::column()
-                    .w_fill()
-                    .max_w(720)
-                    .p(24)
-                    .gap(16)
-                    .bg(theme.surface)
-                    .border(1, theme.border)
-                    .rounded(theme.radius_lg)
-                    .shadow(6, 2, theme.shadow),
-            )
-            .children(|ui| {
-                ui.text(t!("form-hint")).muted().text_sm();
-
-                // A fixed two-column grid keeps the pairs stable as optional
-                // credential fields appear and disappear with the auth kind.
-                ui.grid_cols(2).w_fill().gap(16).children(|ui| {
-                    ui.field(t!("form-field-url")).children(|ui| {
-                        let submitted = ui
-                            .text_input(&mut self.form.url)
-                            .placeholder("https://dav.example.com/")
+            ui.scroll()
+                .w_fill()
+                .h_fill()
+                .scrollbar(Scrollbar::Scroll)
+                .scrollbar_gutter()
+                .children(|ui| {
+                    ui.container(
+                        Style::column()
                             .w_fill()
-                            .submitted();
-                        if submitted && self.save_service() {
-                            self.back_to_services();
-                        }
-                    });
+                            .max_w(720)
+                            .p(24)
+                            .gap(16)
+                            .bg(theme.surface)
+                            .border(1, theme.border)
+                            .rounded(theme.radius_lg)
+                            .shadow(6, 2, theme.shadow),
+                    )
+                    .children(|ui| {
+                        ui.text(t!("form-hint")).muted().text_sm();
 
-                    ui.field(t!("form-field-auth")).children(|ui| {
-                        ui.select(&mut self.form.auth, &AuthKind::all()).w_fill();
-                    });
+                        // A fixed two-column grid keeps the pairs stable as optional
+                        // credential fields appear and disappear with the auth kind.
+                        ui.grid_cols(2).w_fill().gap(16).children(|ui| {
+                            ui.field(t!("form-field-url")).children(|ui| {
+                                let submitted = ui
+                                    .text_input(&mut self.form.url)
+                                    .placeholder("https://dav.example.com/")
+                                    .w_fill()
+                                    .submitted();
+                                if submitted {
+                                    self.submit_save();
+                                }
+                            });
 
-                    if self.form.auth == AuthKind::Basic {
-                        ui.field(t!("form-field-username")).children(|ui| {
-                            ui.text_input(&mut self.form.username).w_fill();
+                            ui.field(t!("form-field-auth")).children(|ui| {
+                                ui.select(&mut self.form.auth, &AuthKind::all()).w_fill();
+                            });
+
+                            ui.field(t!("form-field-vendor")).children(|ui| {
+                                ui.select(&mut self.form.vendor, &WebDavVendor::all())
+                                    .w_fill();
+                            });
+
+                            ui.field(t!("form-field-name")).children(|ui| {
+                                ui.text_input(&mut self.form.name)
+                                    .placeholder(t!("form-placeholder-name"))
+                                    .w_fill();
+                            });
+
+                            if self.form.auth == AuthKind::Basic {
+                                ui.field(t!("form-field-username")).children(|ui| {
+                                    ui.text_input(&mut self.form.username).w_fill();
+                                });
+                                ui.field(t!("form-field-password")).children(|ui| {
+                                    ui.text_input(&mut self.form.password).password().w_fill();
+                                });
+                            } else if self.form.auth == AuthKind::Bearer {
+                                ui.field("Token").children(|ui| {
+                                    ui.text_input(&mut self.form.token).password().w_fill();
+                                });
+                                // Keep the two-column grid balanced when only one
+                                // credential field is present.
+                                ui.container(Style::column().w_fill()).children(|_| {});
+                            }
+
+                            ui.field(t!("form-field-drive")).children(|ui| {
+                                let label = if self.form.drive.trim().is_empty() {
+                                    t!("form-no-drive").to_string()
+                                } else {
+                                    self.form.drive.clone()
+                                };
+                                if ui
+                                    .button(label)
+                                    .outline()
+                                    .w(170)
+                                    .tooltip(t!("form-field-drive"))
+                                    .clicked()
+                                {
+                                    ui.open_dialog(DRIVE_PICKER_KEY);
+                                }
+                            });
+
+                            // The switch and the checkbox carry their own labels, so the
+                            // field labels above them only name the row.
+                            ui.field(t!("form-field-security")).children(|ui| {
+                                ui.checkbox(
+                                    &mut self.form.accept_invalid_certs,
+                                    t!("form-checkbox-invalid-certs"),
+                                );
+                            });
                         });
-                        ui.field(t!("form-field-password")).children(|ui| {
-                            ui.text_input(&mut self.form.password).password().w_fill();
-                        });
-                    } else if self.form.auth == AuthKind::Bearer {
-                        ui.field("Token").children(|ui| {
-                            ui.text_input(&mut self.form.token).password().w_fill();
-                        });
-                    }
 
-                    ui.field(t!("form-field-name")).children(|ui| {
-                        ui.text_input(&mut self.form.name)
-                            .placeholder(t!("form-placeholder-name"))
-                            .w_fill();
-                    });
-
-                    ui.field(t!("form-field-drive")).children(|ui| {
-                        let choices: Vec<(usize, String)> =
-                            self.drive_choices.iter().cloned().enumerate().collect();
-                        if choices.is_empty() {
-                            ui.text(t!("form-no-drive")).muted();
-                        } else {
-                            ui.select(&mut self.drive_choice_index, &choices).w_fill();
-                        }
-                    });
-
-                    ui.field(t!("form-field-cache-mode")).children(|ui| {
-                        ui.select(&mut self.form.cache_mode, &CacheMode::choices())
-                            .w_fill();
-                    });
-
-                    // The switch and the checkbox carry their own labels, so the
-                    // field labels above them only name the row.
-                    ui.field(t!("form-field-auto-mount")).children(|ui| {
-                        ui.switch(&mut self.form.auto_mount, "")
-                            .tooltip(t!("form-switch-auto-mount-tooltip"));
-                    });
-
-                    ui.field(t!("form-field-security")).children(|ui| {
-                        ui.checkbox(
-                            &mut self.form.accept_invalid_certs,
-                            t!("form-checkbox-invalid-certs"),
-                        );
-                    });
-                });
-
-                let cache_hint = match self.form.cache_mode {
-                    CacheMode::Off => t!("form-hint-cache-off").to_string(),
-                    CacheMode::Minimal => t!("form-hint-cache-minimal").to_string(),
-                    CacheMode::Writes => t!("form-hint-cache-writes").to_string(),
-                    CacheMode::Full => t!("form-hint-cache-full").to_string(),
-                };
-                ui.text(cache_hint).muted().text_sm();
-                // What this service already holds, so the choice above is not
-                // made blind. A service that is not saved yet has no directory
-                // and therefore no line.
-                if let Some(usage) = self
-                    .cache_usage
-                    .get(&self.form.id)
-                    .filter(|usage| usage.files > 0)
-                {
-                    ui.text(t!(
-                        "form-hint-cache-usage",
-                        size = format_bytes(usage.bytes),
-                        files = usage.files
-                    ))
-                    .muted()
-                    .text_sm();
-                }
-                if let Some(wanted) = self.form.pending_cache_mode {
-                    ui.text(t!("form-hint-cache-pending", mode = wanted.label()))
+                        // Cache mode, custom headers and the global cleanup
+                        // policy live in the tabbed advanced drawer, opened
+                        // from the action row below.
+                        ui.text(t!(
+                            "form-hint-cache-mode-current",
+                            mode = self.form.cache_mode.label()
+                        ))
                         .muted()
                         .text_sm();
-                }
-                ui.text(t!("form-hint-auto-mount")).muted().text_sm();
+                        let cache_hint = match self.form.cache_mode {
+                            CacheMode::Off => t!("form-hint-cache-off").to_string(),
+                            CacheMode::Minimal => t!("form-hint-cache-minimal").to_string(),
+                            CacheMode::Writes => t!("form-hint-cache-writes").to_string(),
+                            CacheMode::Full => t!("form-hint-cache-full").to_string(),
+                        };
+                        ui.text(cache_hint).muted().text_sm();
+                        ui.text(t!("form-hint-auto-mount")).muted().text_sm();
 
-                ui.separator();
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui
-                        .button(t!("common-cancel"))
-                        .outline()
-                        .tooltip(t!("dlg-cancel-edit-tooltip"))
-                        .clicked()
-                    {
-                        self.back_to_services();
-                    }
-                    if ui
-                        .button(t!("common-save"))
-                        .outline()
-                        .tooltip(t!("dlg-save-tooltip"))
-                        .clicked()
-                        && self.save_service()
-                    {
-                        self.back_to_services();
-                    }
-                    if ui
-                        .button(t!("dlg-save-browse"))
-                        .primary()
-                        .tooltip(t!("dlg-save-browse-tooltip"))
-                        .clicked()
-                    {
-                        self.start_connect();
-                    }
+                        ui.separator();
+
+                        // Action row: Advanced sits on the left; Cancel and
+                        // Save stay together on the right.
+                        ui.row()
+                            .w_fill()
+                            .gap(8)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                if ui
+                                    .button(t!("form-advanced-settings"))
+                                    .outline()
+                                    .w(120)
+                                    .tooltip(t!("form-advanced-settings-tooltip"))
+                                    .clicked()
+                                {
+                                    ui.open_dialog(ADVANCED_SETTINGS_KEY);
+                                }
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    if ui
+                                        .button(t!("common-cancel"))
+                                        .outline()
+                                        .w(120)
+                                        .tooltip(t!("dlg-cancel-edit-tooltip"))
+                                        .clicked()
+                                    {
+                                        self.back_to_services();
+                                    }
+                                    if ui
+                                        .button(t!("common-save"))
+                                        .primary()
+                                        .w(120)
+                                        .tooltip(t!("dlg-save-tooltip"))
+                                        .clicked()
+                                    {
+                                        self.submit_save();
+                                    }
+                                });
+                            });
+
+                        if self.status != t!("status-ready").to_string()
+                            && self.status != t!("status-disconnected").to_string()
+                        {
+                            ui.text(&self.status)
+                                .muted()
+                                .text_sm()
+                                .tooltip(&self.status);
+                        }
+                    });
+                    ui.text(t!("form-url-hint")).muted().text_sm();
                 });
+        });
 
-                if self.status != t!("status-ready").to_string()
-                    && self.status != t!("status-disconnected").to_string()
-                {
-                    ui.text(&self.status).muted().text_sm();
+        // Single-choice drive picker in a bottom drawer: a compact letter
+        // grid replaces the tall select popup that covered the form.
+        let _ = ui
+            .drawer(DRIVE_PICKER_KEY)
+            .title(t!("form-field-drive"))
+            .w(420)
+            .children(|ui| {
+                let has_choice = self
+                    .drive_choices
+                    .iter()
+                    .any(|drive| !drive.trim().is_empty());
+                if !has_choice {
+                    ui.text(t!("form-no-drive")).muted();
+                } else {
+                    ui.grid_cols(6).w_fill().gap(8).children(|ui| {
+                        for (index, drive) in self.drive_choices.iter().enumerate() {
+                            if drive.trim().is_empty() {
+                                continue;
+                            }
+                            let button = ui.button(drive.clone()).w_fill();
+                            let button = if index == self.drive_choice_index {
+                                button.primary()
+                            } else {
+                                button.outline()
+                            };
+                            if button.clicked() {
+                                self.drive_choice_index = index;
+                                self.form.drive = drive.clone();
+                                ui.close_dialog(DRIVE_PICKER_KEY);
+                            }
+                        }
+                    });
                 }
+                ui.separator();
+                ui.field(t!("form-field-auto-mount")).children(|ui| {
+                    ui.switch(&mut self.form.auto_mount, "")
+                        .tooltip(t!("form-switch-auto-mount-tooltip"));
+                });
+                ui.text(t!("form-hint-auto-mount")).muted().text_sm();
             });
 
-            ui.text(t!("form-url-hint")).muted().text_sm();
-        });
+        // Advanced settings drawer: a tab bar splits the three feature areas
+        // so each has room without lengthening the configuration form.
+        let _ = ui
+            .drawer(ADVANCED_SETTINGS_KEY)
+            .title(t!("form-advanced-settings"))
+            .w(680)
+            .children(|ui| {
+                let tabs = [
+                    (AdvancedTab::Cache, t!("advanced-tab-cache").to_string()),
+                    (AdvancedTab::Headers, t!("advanced-tab-headers").to_string()),
+                    (AdvancedTab::Cleanup, t!("advanced-tab-cleanup").to_string()),
+                ];
+                let _ = ui.tabs(&mut self.advanced_tab, &tabs).line();
+
+                match self.advanced_tab {
+                    AdvancedTab::Cache => {
+                        ui.field(t!("form-field-cache-mode")).children(|ui| {
+                            ui.select(&mut self.form.cache_mode, &CacheMode::choices())
+                                .w_fill();
+                        });
+                        let cache_hint = match self.form.cache_mode {
+                            CacheMode::Off => t!("form-hint-cache-off").to_string(),
+                            CacheMode::Minimal => t!("form-hint-cache-minimal").to_string(),
+                            CacheMode::Writes => t!("form-hint-cache-writes").to_string(),
+                            CacheMode::Full => t!("form-hint-cache-full").to_string(),
+                        };
+                        ui.text(cache_hint).muted().text_sm();
+                        // What this service already holds, so the choice above is not
+                        // made blind. A service that is not saved yet has no directory
+                        // and therefore no line.
+                        if let Some(usage) = self
+                            .cache_usage
+                            .get(&self.form.id)
+                            .filter(|usage| usage.files > 0)
+                        {
+                            ui.text(t!(
+                                "form-hint-cache-usage",
+                                size = format_bytes(usage.bytes),
+                                files = usage.files
+                            ))
+                            .muted()
+                            .text_sm();
+                        }
+                        if let Some(wanted) = self.form.pending_cache_mode {
+                            ui.text(t!("form-hint-cache-pending", mode = wanted.label()))
+                                .muted()
+                                .text_sm();
+                        }
+                    }
+                    AdvancedTab::Headers => {
+                        ui.field(t!("form-field-headers")).children(|ui| {
+                            ui.textarea(&mut self.form.headers)
+                                .placeholder("X-Custom: value");
+                        });
+                    }
+                    AdvancedTab::Cleanup => {
+                        ui.text(t!("form-cache-policy-title")).text_sm();
+                        ui.text(t!("form-cache-policy-age")).text_sm();
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            for (index, (key, _)) in CACHE_AGE_CHOICES.iter().enumerate() {
+                                let button = ui.button(t!(*key).to_string()).w_fill();
+                                let button = if index == self.cache_age_choice {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                };
+                                if button.clicked() {
+                                    self.cache_age_choice = index;
+                                    self.config.cache_max_age_secs = CACHE_AGE_CHOICES[index].1;
+                                    self.persist_cache_policy();
+                                }
+                            }
+                        });
+
+                        ui.text(t!("form-cache-policy-size")).text_sm();
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            for (index, (key, _)) in CACHE_SIZE_CHOICES.iter().enumerate() {
+                                let button = ui.button(t!(*key).to_string()).w_fill();
+                                let button = if index == self.cache_size_choice {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                };
+                                if button.clicked() {
+                                    self.cache_size_choice = index;
+                                    self.config.cache_max_size_mib = CACHE_SIZE_CHOICES[index].1;
+                                    self.persist_cache_policy();
+                                }
+                            }
+                        });
+
+                        ui.text(t!("form-cache-policy-poll")).text_sm();
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            for (index, (key, _)) in CACHE_POLL_CHOICES.iter().enumerate() {
+                                let button = ui.button(t!(*key).to_string()).w_fill();
+                                let button = if index == self.cache_poll_choice {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                };
+                                if button.clicked() {
+                                    self.cache_poll_choice = index;
+                                    self.config.cache_poll_interval_secs =
+                                        CACHE_POLL_CHOICES[index].1;
+                                    self.persist_cache_policy();
+                                }
+                            }
+                        });
+
+                        ui.text(t!("form-hint-cache-policy")).muted().text_sm();
+                    }
+                }
+            });
     }
 
     fn browser_view(&mut self, ui: &mut Ui<'_>) {
@@ -3488,6 +3822,18 @@ impl App for ClientApp {
                 .key(("mount-failure", id));
         }
 
+        // Form validation errors use the same toast stack, keyed per slot so a
+        // new rejection replaces the previous one instead of accumulating.
+        for (index, (title, body)) in std::mem::take(&mut self.form_toasts)
+            .into_iter()
+            .enumerate()
+        {
+            ui.toast(title)
+                .warning()
+                .description(body)
+                .key(("form-validation", index));
+        }
+
         // Headless helpers leave notices here instead of pushing a Windows
         // notification while this window is open. Show each as a toast in the
         // same bottom-right stack; the key is unique so two events never
@@ -3614,10 +3960,10 @@ mod tests {
     use cpui::t;
 
     use super::{
-        ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, ServiceRow,
-        ServiceStatus, UNMOUNT_PENDING, View, format_bytes, format_time_cached, is_settling,
-        mount_failure_status, mount_success_status, mounted_drive_path, probe_targets,
-        scan_interval,
+        ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, SaveUrlError,
+        ServiceRow, ServiceStatus, UNMOUNT_PENDING, View, format_bytes, format_time_cached,
+        is_settling, mount_failure_status, mount_success_status, mounted_drive_path, probe_targets,
+        scan_interval, validate_save_url,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
@@ -4214,6 +4560,43 @@ mod tests {
         assert!(!app.mount_failure_toasts.is_empty());
         render_frame(&mut app);
         assert!(app.mount_failure_toasts.is_empty());
+    }
+
+    #[test]
+    fn save_url_validation_requires_scheme_host_and_trailing_slash() {
+        assert_eq!(validate_save_url("  "), Err(SaveUrlError::Empty));
+        assert_eq!(
+            validate_save_url("dav.example.com/"),
+            Err(SaveUrlError::Incomplete)
+        );
+        assert_eq!(validate_save_url("https://"), Err(SaveUrlError::Incomplete));
+        assert_eq!(
+            validate_save_url("ftp://dav.example.com/"),
+            Err(SaveUrlError::Incomplete)
+        );
+        assert_eq!(
+            validate_save_url("https://dav.example.com"),
+            Err(SaveUrlError::MissingTrailingSlash)
+        );
+        assert_eq!(
+            validate_save_url("https://dav.example.com:8443/dav"),
+            Err(SaveUrlError::MissingTrailingSlash)
+        );
+        assert_eq!(validate_save_url("https://dav.example.com/"), Ok(()));
+        assert_eq!(validate_save_url("http://127.0.0.1:8080/dav/"), Ok(()));
+    }
+
+    #[test]
+    fn submit_save_rejects_invalid_url_with_a_toast() {
+        let mut app = app_with_drives(&["X:"]);
+        app.view = View::Edit;
+        app.form.url = "https://dav.example.com".into();
+        assert!(!app.submit_save());
+        assert_eq!(app.saving_probe, None);
+        assert_eq!(app.form_toasts.len(), 1);
+        assert_eq!(app.form_toasts[0].0, t!("form-toast-url-slash").to_string());
+        render_frame(&mut app);
+        assert!(app.form_toasts.is_empty());
     }
 
     #[test]

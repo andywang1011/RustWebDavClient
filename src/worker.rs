@@ -23,6 +23,10 @@ pub enum Job {
         id: String,
         profile: ConnectionProfile,
     },
+    /// Reachability check for the edit form before saving a service.
+    ValidateSave {
+        profile: ConnectionProfile,
+    },
     List {
         client: Arc<DavClient>,
         path: String,
@@ -81,6 +85,10 @@ pub enum Event {
     /// misleading "server unreachable".
     Probed {
         id: String,
+        result: Result<(), ProbeFailure>,
+    },
+    /// Outcome of the edit form's pre-save reachability check.
+    SaveValidated {
         result: Result<(), ProbeFailure>,
     },
     Listed(Result<Vec<DavItem>, String>),
@@ -190,6 +198,15 @@ fn execute(job: Job, events: &Sender<Event>) -> Option<Event> {
                     error: error.to_string(),
                 });
             Some(Event::Probed { id, result })
+        }
+        Job::ValidateSave { profile } => {
+            let result = DavClient::connect(&profile)
+                .and_then(|client| client.list("/", 1).map(|_| ()))
+                .map_err(|error: DavError| ProbeFailure {
+                    category: error.category(),
+                    error: error.to_string(),
+                });
+            Some(Event::SaveValidated { result })
         }
         Job::List { client, path } => {
             let result = client.list(&path, 1).map_err(|e| e.to_string());

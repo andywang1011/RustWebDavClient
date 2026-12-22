@@ -28,6 +28,8 @@ pub(crate) mod spool;
 pub mod winfsp;
 
 use std::process::{Child, Command, Stdio};
+#[cfg(feature = "winfsp")]
+use std::time::SystemTime;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -290,7 +292,10 @@ pub fn service_cache_usage(_profile: &ConnectionProfile) -> CacheUsage {
 /// are removed, so a queue entry that is still owed to the server always
 /// survives.
 #[cfg(feature = "winfsp")]
-pub fn sweep_after_unmount(profile: &ConnectionProfile) -> usize {
+pub fn sweep_after_unmount(
+    profile: &ConnectionProfile,
+    policy: &crate::config::CachePolicy,
+) -> usize {
     let dir = spool::service_dir(&spool::service_root(), &profile.id);
     if !dir.is_dir() {
         return 0;
@@ -306,13 +311,17 @@ pub fn sweep_after_unmount(profile: &ConnectionProfile) -> usize {
         );
         return 0;
     };
-    let mut removed = spool::gc_orphans(&dir, &keep, spool::ORPHAN_MAX_AGE);
+    let now = SystemTime::now();
+    let main = spool::sweep_orphans(&dir, &keep, policy, now);
     // Direct-mode buffers are never queued, so nothing there is referenced.
-    removed += spool::gc_orphans(
+    let txn = spool::sweep_orphans(
         &spool::txn_dir(&dir),
         &std::collections::HashSet::new(),
-        spool::ORPHAN_MAX_AGE,
+        policy,
+        now,
     );
+    let removed = main.removed + txn.removed;
+    let bytes = main.bytes.saturating_add(txn.bytes);
     if removed > 0 {
         crate::diag::log_line(
             &serde_json::json!({
@@ -320,6 +329,7 @@ pub fn sweep_after_unmount(profile: &ConnectionProfile) -> usize {
                 "id": profile.id,
                 "dir": dir.display().to_string(),
                 "removed": removed,
+                "bytes": bytes,
             })
             .to_string(),
         );
@@ -328,7 +338,10 @@ pub fn sweep_after_unmount(profile: &ConnectionProfile) -> usize {
 }
 
 #[cfg(not(feature = "winfsp"))]
-pub fn sweep_after_unmount(_profile: &ConnectionProfile) -> usize {
+pub fn sweep_after_unmount(
+    _profile: &ConnectionProfile,
+    _policy: &crate::config::CachePolicy,
+) -> usize {
     0
 }
 

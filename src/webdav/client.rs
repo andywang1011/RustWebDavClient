@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use cpui::t;
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -58,10 +58,16 @@ impl DavClient {
         base.set_query(None);
         base.set_fragment(None);
 
-        let builder = Client::builder()
+        let mut builder = Client::builder()
             .timeout(timeout)
             .connect_timeout(connect_timeout)
             .redirect(reqwest::redirect::Policy::limited(5));
+        // The profile switch is exposed in the connection form; forward it to
+        // reqwest so self-signed or otherwise invalid certificates are accepted
+        // only when the user explicitly opted in.
+        if profile.accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
 
         Ok(Self {
             base,
@@ -199,20 +205,26 @@ impl DavClient {
         let url = self.url(remote)?;
         let content_type = guess_content_type(local);
 
+        let mut request = self
+            .auth(self.http.put(url))
+            .header("Content-Type", content_type);
+        // OwnCloud-family servers (and Fastmail / rclone serve) restore the
+        // original modification time when PUT carries X-OC-Mtime in Unix
+        // seconds. Only send it for vendors known to honour the header.
+        if self.profile.vendor.supports_oc_mtime()
+            && let Ok(modified) = metadata.modified()
+            && let Ok(elapsed) = modified.duration_since(UNIX_EPOCH)
+        {
+            request = request.header("X-OC-Mtime", elapsed.as_secs().to_string());
+        }
         let response = if total <= 32 * 1024 * 1024 {
             let data = std::fs::read(local)?;
             progress(0, total);
-            self.auth(self.http.put(url))
-                .header("Content-Type", content_type)
-                .body(data)
-                .send()?
+            request.body(data).send()?
         } else {
             let file = std::fs::File::open(local)?;
             progress(0, total);
-            self.auth(self.http.put(url))
-                .header("Content-Type", content_type)
-                .body(file)
-                .send()?
+            request.body(file).send()?
         };
         check_status(&response, "PUT")?;
         progress(total, total);
@@ -289,14 +301,20 @@ impl DavClient {
 
     // -- internals ---------------------------------------------------------
 
-    fn auth(&self, request: RequestBuilder) -> RequestBuilder {
-        match self.profile.auth {
+    fn auth(&self, mut request: RequestBuilder) -> RequestBuilder {
+        request = match self.profile.auth {
             AuthKind::Anonymous => request,
             AuthKind::Basic => {
                 request.basic_auth(&self.profile.username, Some(&self.profile.password))
             }
             AuthKind::Bearer => request.bearer_auth(&self.profile.token),
+        };
+        // Custom headers come last so a gateway can override Authorization or
+        // supply a Cookie. Invalid lines are ignored rather than failing I/O.
+        for (name, value) in parse_custom_headers(&self.profile.headers) {
+            request = request.header(name, value);
         }
+        request
     }
 
     fn url(&self, path: &str) -> Result<Url, DavError> {
@@ -347,6 +365,29 @@ fn check_status(response: &Response, method: &'static str) -> Result<(), DavErro
     })
 }
 
+/// Parse one `Name: Value` header per line, skipping blank lines, comments and
+/// malformed entries. Both name and value are validated against http crate
+/// rules before they ever reach a request.
+fn parse_custom_headers(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            let value = value.trim();
+            if reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || reqwest::header::HeaderValue::from_str(value).is_err()
+            {
+                return None;
+            }
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 fn guess_content_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -370,5 +411,155 @@ fn guess_content_type(path: &Path) -> &'static str {
         "gz" => "application/gzip",
         "mp4" => "video/mp4",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_builds_a_client_for_both_certificate_modes() {
+        let mut profile = ConnectionProfile {
+            url: "https://dav.example.com/".into(),
+            ..ConnectionProfile::default()
+        };
+        for accept_invalid_certs in [false, true] {
+            profile.accept_invalid_certs = accept_invalid_certs;
+            let client = DavClient::connect(&profile).expect("client construction");
+            assert_eq!(client.profile.accept_invalid_certs, accept_invalid_certs);
+            assert_eq!(client.endpoint(), "https://dav.example.com/");
+        }
+    }
+
+    #[test]
+    fn upload_sends_x_oc_mtime_only_for_supporting_vendors() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        use crate::webdav::WebDavVendor;
+
+        let dir = std::env::temp_dir().join(format!("rwdav-oc-mtime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let local = dir.join("note.txt");
+        std::fs::write(&local, b"hello").expect("write local file");
+        let expected = std::fs::metadata(&local)
+            .expect("metadata")
+            .modified()
+            .expect("modified")
+            .duration_since(UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_secs()
+            .to_string();
+
+        for (vendor, expect_header) in [
+            (WebDavVendor::Nextcloud, true),
+            (WebDavVendor::Owncloud, true),
+            (WebDavVendor::Infinitescale, true),
+            (WebDavVendor::Fastmail, true),
+            (WebDavVendor::Rclone, true),
+            (WebDavVendor::Other, false),
+            (WebDavVendor::Sharepoint, false),
+            (WebDavVendor::SharepointNtlm, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let port = listener.local_addr().expect("local addr").port();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                stream
+                    .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+                    .expect("respond");
+                String::from_utf8_lossy(&request).into_owned()
+            });
+
+            let profile = ConnectionProfile {
+                url: format!("http://127.0.0.1:{port}/"),
+                vendor,
+                ..ConnectionProfile::default()
+            };
+            let client = DavClient::connect(&profile).expect("client");
+            client
+                .upload("/note.txt", &local, |_, _| {})
+                .expect("upload");
+            let request = server.join().expect("server thread");
+            let header = format!("x-oc-mtime: {expected}\r\n");
+            let found = request.to_ascii_lowercase().contains(&header);
+            assert_eq!(found, expect_header, "unexpected header for {vendor:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_headers_skip_comments_and_invalid_lines() {
+        let parsed = parse_custom_headers(
+            "# a comment\n\nX-Trace: abc123\nCookie: a=1; b=2\ninvalid line\nBad Name: x\nX-Bad-Value: \u{0001}\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ("X-Trace".to_owned(), "abc123".to_owned()),
+                ("Cookie".to_owned(), "a=1; b=2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_headers_reach_the_server_and_override_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..n]);
+                if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = b"<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"></d:multistatus>";
+            let response = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("respond headers");
+            stream.write_all(body).expect("respond body");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/"),
+            auth: AuthKind::Basic,
+            username: "u".into(),
+            password: "p".into(),
+            headers: "# comment\nX-Trace: abc123\nAuthorization: Bearer override\n".into(),
+            ..Default::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        client.list("/", 1).expect("list");
+        let request = server.join().expect("server thread").to_ascii_lowercase();
+        assert!(request.contains("x-trace: abc123\r\n"));
+        assert!(request.contains("authorization: bearer override\r\n"));
     }
 }

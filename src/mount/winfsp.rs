@@ -961,6 +961,7 @@ pub fn mount(
             .map_err(|e| {
                 MountFailure::other(t!("err-writeback-init", error = e.to_string()).to_string())
             })?
+            .with_cache_policy(crate::config::load().cache_policy())
             .with_refresh(status::refresh_dir(), &profile.id),
     );
     writebacks.clone().start();

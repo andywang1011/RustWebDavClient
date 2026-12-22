@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use cpui::t;
 
+use crate::config::CachePolicy;
 use crate::diag;
 use crate::mount::spool;
 use crate::mount::status;
@@ -233,6 +234,8 @@ pub struct WritebackManager {
     notified: Mutex<HashMap<String, Instant>>,
     /// `Some` once the mount process opts into honouring refresh requests.
     refresh: Option<RefreshWatch>,
+    /// Global age and size limits for reclaiming unreferenced spool buffers.
+    cache_policy: CachePolicy,
     /// Test hook: force PUT failures for a window after mount. `None` in normal use.
     fail_until: Option<Instant>,
     #[cfg(test)]
@@ -267,6 +270,7 @@ impl WritebackManager {
             upload_done: Condvar::new(),
             notified: Mutex::new(HashMap::new()),
             refresh: None,
+            cache_policy: CachePolicy::default(),
             fail_until,
             #[cfg(test)]
             upload_gate: None,
@@ -291,6 +295,12 @@ impl WritebackManager {
             );
         }
         Ok(manager)
+    }
+
+    /// Apply the persisted spool age, size and poll-interval policy.
+    pub fn with_cache_policy(mut self, policy: CachePolicy) -> Self {
+        self.cache_policy = policy;
+        self
     }
 
     /// Honour refresh markers written by the GUI at `dir/<id>.json`.
@@ -347,12 +357,49 @@ impl WritebackManager {
         std::thread::Builder::new()
             .name("webdav-writeback-retry".into())
             .spawn(move || {
+                let mut last_gc = Instant::now();
                 loop {
                     std::thread::sleep(Duration::from_secs(RETICK_SECONDS));
                     self.retry_tick();
+                    if last_gc.elapsed() >= self.cache_policy.poll_interval {
+                        self.gc_tick();
+                        last_gc = Instant::now();
+                    }
                 }
             })
             .expect("spawn writeback retry thread");
+    }
+
+    /// Sweep unreferenced buffers on the configured poll interval.
+    ///
+    /// Files owned by the pending queue or by a live upload slot are protected
+    /// from both the age rule and the size cap, so reclamation can never
+    /// discard data the mount process still owes to the server.
+    fn gc_tick(&self) {
+        let mut keep = self.pending_files();
+        keep.extend(self.slots.lock().unwrap().keys().cloned());
+        let mut removed = 0;
+        let mut bytes = 0u64;
+        for (dir, protected) in [
+            (self.spool_dir.clone(), keep),
+            (spool::txn_dir(&self.spool_dir), HashSet::new()),
+        ] {
+            let outcome =
+                spool::sweep_orphans(&dir, &protected, &self.cache_policy, SystemTime::now());
+            removed += outcome.removed;
+            bytes = bytes.saturating_add(outcome.bytes);
+        }
+        if removed > 0 {
+            diag::log_line(
+                &serde_json::json!({
+                    "event": "spool_gc_periodic",
+                    "dir": self.spool_dir.display().to_string(),
+                    "removed": removed,
+                    "bytes": bytes,
+                })
+                .to_string(),
+            );
+        }
     }
 
     /// Invalidate matching upload slots and optionally wait for them to leave
@@ -1346,6 +1393,41 @@ mod tests {
             cache.get("/docs").is_none(),
             "a second click must not be dropped as 'already seen'"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_tick_protects_queued_and_in_flight_buffers() {
+        let dir = temp_dir("gc-tick");
+        let manager = manager(&dir).with_cache_policy(CachePolicy {
+            max_age: None,
+            max_bytes: Some(10),
+            poll_interval: Duration::from_secs(60),
+        });
+        let orphan = spool::reserve_spool(&dir, "/orphan.txt").unwrap();
+        let queued = spool::reserve_spool(&dir, "/queued.txt").unwrap();
+        let live = spool::reserve_spool(&dir, "/live.txt").unwrap();
+        std::fs::write(&orphan, b"12345678901234567890").unwrap();
+        std::fs::write(&queued, b"12345").unwrap();
+        std::fs::write(&live, b"12345").unwrap();
+        let queued_name = queued.file_name().unwrap().to_string_lossy().into_owned();
+        let live_name = live.file_name().unwrap().to_string_lossy().into_owned();
+        manager
+            .pending
+            .lock()
+            .unwrap()
+            .push(entry("/queued.txt", &queued_name));
+        manager
+            .slots
+            .lock()
+            .unwrap()
+            .insert(live_name, UploadSlot::default());
+
+        manager.gc_tick();
+
+        assert!(!orphan.exists(), "the unreferenced buffer is reclaimed");
+        assert!(queued.exists(), "a queued upload is never deleted");
+        assert!(live.exists(), "a live upload slot is never deleted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

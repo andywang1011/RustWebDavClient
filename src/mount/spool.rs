@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::CachePolicy;
 use crate::mount::status::sanitize_id;
 use crate::webdav::{ConnectionProfile, DavError};
 
@@ -306,13 +307,42 @@ where
     }
 }
 
-/// Remove unreferenced spool files older than `max_age`.
-pub(crate) fn gc_orphans(dir: &Path, keep: &HashSet<String>, max_age: Duration) -> usize {
+/// Files and bytes reclaimed by one spool sweep.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SweepOutcome {
+    pub removed: usize,
+    pub bytes: u64,
+}
+
+/// Reclaim unreferenced spool files by idle age and total size.
+///
+/// `keep` holds names owned by the pending queue or a live handle; those files
+/// are never candidates. Age eviction runs first, then the size cap deletes
+/// the least recently active remaining files until the reclaimable total fits.
+/// Queue-referenced uploads are excluded from the cap, so a busy queue can
+/// never be trimmed into data loss. The caller must skip the sweep when the
+/// queue cannot be parsed, rather than passing an empty `keep` set.
+///
+/// Activity uses the file's modification time: an orphan buffer is never
+/// reused as a write base, so its last write is its last use, and Windows
+/// commonly disables NTFS last-access updates, which makes `accessed()`
+/// unreliable for deciding what is stale.
+pub(crate) fn sweep_orphans(
+    dir: &Path,
+    keep: &HashSet<String>,
+    policy: &CachePolicy,
+    now: SystemTime,
+) -> SweepOutcome {
+    struct Candidate {
+        path: PathBuf,
+        len: u64,
+        activity: SystemTime,
+    }
+
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return SweepOutcome::default();
     };
-    let now = SystemTime::now();
-    let mut removed = 0;
+    let mut candidates = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !is_spool_name(&name) || keep.contains(&name) {
@@ -324,17 +354,67 @@ pub(crate) fn gc_orphans(dir: &Path, keep: &HashSet<String>, max_age: Duration) 
         if !file_type.is_file() {
             continue;
         }
-        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if now.duration_since(modified).unwrap_or_default() < max_age {
+        let Ok(activity) = meta.modified() else {
             continue;
-        }
-        if fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+        };
+        candidates.push(Candidate {
+            path: entry.path(),
+            len: meta.len(),
+            activity,
+        });
+    }
+    // Oldest activity first; stable sorting keeps eviction deterministic.
+    candidates.sort_by_key(|candidate| candidate.activity);
+
+    let mut outcome = SweepOutcome::default();
+    let mut survivors = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let too_old = policy
+            .max_age
+            .is_some_and(|age| now.duration_since(candidate.activity).unwrap_or_default() >= age);
+        if too_old {
+            if fs::remove_file(&candidate.path).is_ok() {
+                outcome.removed += 1;
+                outcome.bytes = outcome.bytes.saturating_add(candidate.len);
+            }
+        } else {
+            survivors.push(candidate);
         }
     }
-    removed
+
+    if let Some(limit) = policy.max_bytes {
+        // Only reclaimable (unreferenced) buffers count toward the cap.
+        let mut reclaimable: u64 = survivors.iter().map(|candidate| candidate.len).sum();
+        for candidate in survivors {
+            if reclaimable <= limit {
+                break;
+            }
+            if fs::remove_file(&candidate.path).is_ok() {
+                reclaimable = reclaimable.saturating_sub(candidate.len);
+                outcome.removed += 1;
+                outcome.bytes = outcome.bytes.saturating_add(candidate.len);
+            }
+        }
+    }
+    outcome
+}
+
+/// Remove unreferenced spool files older than `max_age` without a size cap.
+pub(crate) fn gc_orphans(dir: &Path, keep: &HashSet<String>, max_age: Duration) -> usize {
+    sweep_orphans(
+        dir,
+        keep,
+        &CachePolicy {
+            max_age: Some(max_age),
+            max_bytes: None,
+            poll_interval: Duration::from_secs(60),
+        },
+        SystemTime::now(),
+    )
+    .removed
 }
 
 /// Drop the pre-upgrade global `%TEMP%\RustWebDavClient-spool` data.
@@ -644,6 +724,77 @@ mod tests {
         assert!(!old_orphan.exists());
         assert!(fresh_orphan.exists());
         assert!(referenced.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn size_cap_evicts_oldest_reclaimable_first_and_protects_queued() {
+        let root = temp_root("cap");
+        let oldest = reserve_spool(&root, "/old.txt").unwrap();
+        let middle = reserve_spool(&root, "/mid.txt").unwrap();
+        let newest = reserve_spool(&root, "/new.txt").unwrap();
+        let queued = reserve_spool(&root, "/queued.txt").unwrap();
+        let now = SystemTime::now();
+        for (path, bytes, age_secs) in [
+            (&oldest, 100u64, 1800u64),
+            (&middle, 100u64, 900u64),
+            (&newest, 100u64, 60u64),
+            (&queued, 500u64, 3600u64),
+        ] {
+            fs::write(path, vec![b'x'; bytes as usize]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_secs))
+                .unwrap();
+        }
+        let keep: HashSet<String> = [queued.file_name().unwrap().to_string_lossy().into_owned()]
+            .into_iter()
+            .collect();
+        let policy = CachePolicy {
+            max_age: None,
+            max_bytes: Some(150),
+            poll_interval: Duration::from_secs(60),
+        };
+        // 300 reclaimable bytes against a 150-byte cap: the two oldest orphans
+        // go, the newest stays, and the protected 500-byte upload is untouched.
+        let outcome = sweep_orphans(&root, &keep, &policy, now);
+        assert_eq!(outcome.removed, 2);
+        assert_eq!(outcome.bytes, 200);
+        assert!(!oldest.exists());
+        assert!(!middle.exists());
+        assert!(newest.exists());
+        assert!(queued.exists());
+        assert_eq!(fs::metadata(&queued).unwrap().len(), 500);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn age_eviction_runs_before_size_cap() {
+        let root = temp_root("age-cap");
+        let stale = reserve_spool(&root, "/stale.txt").unwrap();
+        let recent = reserve_spool(&root, "/recent.txt").unwrap();
+        let now = SystemTime::now();
+        for (path, bytes, age_secs) in [(&stale, 50u64, 7200u64), (&recent, 50u64, 60u64)] {
+            fs::write(path, vec![b'x'; bytes as usize]).unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age_secs))
+                .unwrap();
+        }
+        let policy = CachePolicy {
+            max_age: Some(Duration::from_secs(3600)),
+            max_bytes: Some(50),
+            poll_interval: Duration::from_secs(60),
+        };
+        let outcome = sweep_orphans(&root, &HashSet::new(), &policy, now);
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.bytes, 50);
+        assert!(!stale.exists());
+        assert!(recent.exists());
         let _ = fs::remove_dir_all(&root);
     }
 

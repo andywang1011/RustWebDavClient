@@ -24,6 +24,53 @@ impl AuthKind {
     }
 }
 
+/// Known WebDAV server implementations that enable protocol extensions.
+///
+/// Plain WebDAV does not carry a modification timestamp on upload. Servers in
+/// [`Self::supports_oc_mtime`] honour `X-OC-Mtime` on PUT, so the client can
+/// send the local file's Unix-second mtime instead of letting the server stamp
+/// the upload time. Unknown servers stay on `Other` and keep plain PUT.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebDavVendor {
+    #[default]
+    Other,
+    Nextcloud,
+    Owncloud,
+    Infinitescale,
+    Fastmail,
+    Sharepoint,
+    SharepointNtlm,
+    Rclone,
+}
+
+impl WebDavVendor {
+    /// Localized choices for the server type select widget.
+    pub fn all() -> [(Self, String); 8] {
+        [
+            (Self::Other, t!("vendor-other").to_string()),
+            (Self::Nextcloud, t!("vendor-nextcloud").to_string()),
+            (Self::Owncloud, t!("vendor-owncloud").to_string()),
+            (Self::Infinitescale, t!("vendor-infinitescale").to_string()),
+            (Self::Fastmail, t!("vendor-fastmail").to_string()),
+            (Self::Sharepoint, t!("vendor-sharepoint").to_string()),
+            (
+                Self::SharepointNtlm,
+                t!("vendor-sharepoint-ntlm").to_string(),
+            ),
+            (Self::Rclone, t!("vendor-rclone").to_string()),
+        ]
+    }
+
+    /// Whether the server honours `X-OC-Mtime` on PUT.
+    pub fn supports_oc_mtime(self) -> bool {
+        matches!(
+            self,
+            Self::Nextcloud | Self::Owncloud | Self::Infinitescale | Self::Fastmail | Self::Rclone
+        )
+    }
+}
+
 /// How much of the dataset a mounted drive keeps on the local disk.
 ///
 /// The variants follow the familiar rclone VFS cache modes. `Off` and
@@ -92,6 +139,14 @@ pub struct ConnectionProfile {
     pub password: String,
     pub token: String,
     pub auth: AuthKind,
+    /// Server implementation, enabling vendor-specific extensions. Absent in
+    /// older config files, which therefore stay on `Other`.
+    #[serde(default)]
+    pub vendor: WebDavVendor,
+    /// Extra HTTP headers sent with every request, one `Name: Value` per line.
+    /// Empty lines and `#` comments are ignored.
+    #[serde(default)]
+    pub headers: String,
     pub accept_invalid_certs: bool,
     /// Mount this service as a drive when the GUI starts.
     #[serde(default)]
@@ -191,5 +246,35 @@ mod tests {
             .map(|(mode, _)| mode)
             .collect();
         assert_eq!(offered, vec![CacheMode::Off, CacheMode::Writes]);
+    }
+
+    #[test]
+    fn legacy_profile_defaults_to_generic_vendor() {
+        let mut value = serde_json::to_value(ConnectionProfile::default()).expect("profile json");
+        value.as_object_mut().expect("object").remove("vendor");
+        let profile: ConnectionProfile = serde_json::from_value(value).expect("legacy profile");
+        assert_eq!(profile.vendor, WebDavVendor::Other);
+        assert!(!profile.vendor.supports_oc_mtime());
+    }
+
+    #[test]
+    fn vendor_serde_names_and_oc_mtime_support() {
+        for (vendor, name, supports) in [
+            (WebDavVendor::Other, "\"other\"", false),
+            (WebDavVendor::Nextcloud, "\"nextcloud\"", true),
+            (WebDavVendor::Owncloud, "\"owncloud\"", true),
+            (WebDavVendor::Infinitescale, "\"infinitescale\"", true),
+            (WebDavVendor::Fastmail, "\"fastmail\"", true),
+            (WebDavVendor::Sharepoint, "\"sharepoint\"", false),
+            (WebDavVendor::SharepointNtlm, "\"sharepoint-ntlm\"", false),
+            (WebDavVendor::Rclone, "\"rclone\"", true),
+        ] {
+            assert_eq!(serde_json::to_string(&vendor).expect("encode"), name);
+            assert_eq!(
+                serde_json::from_str::<WebDavVendor>(name).expect("decode"),
+                vendor
+            );
+            assert_eq!(vendor.supports_oc_mtime(), supports);
+        }
     }
 }

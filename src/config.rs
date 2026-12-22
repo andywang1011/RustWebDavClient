@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +62,43 @@ fn default_update_enabled() -> bool {
     true
 }
 
+fn default_cache_max_age_secs() -> u64 {
+    60 * 60
+}
+
+fn default_cache_max_size_mib() -> u64 {
+    1024
+}
+
+fn default_cache_poll_interval_secs() -> u64 {
+    60
+}
+
+/// Global policy for reclaiming unreferenced spool buffers.
+///
+/// Both limits apply only to buffers that no pending queue entry and no live
+/// handle references: unsent writes are user data and are never discarded by
+/// a cache cap. Zero in the persisted fields means "no limit" for that rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// Reclaim unreferenced buffers idle for at least this long.
+    pub max_age: Option<Duration>,
+    /// Cap the total bytes of reclaimable buffers, oldest activity first.
+    pub max_bytes: Option<u64>,
+    /// How often the mount process sweeps its spool directories.
+    pub poll_interval: Duration,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            max_age: Some(Duration::from_secs(default_cache_max_age_secs())),
+            max_bytes: Some(default_cache_max_size_mib() * 1024 * 1024),
+            poll_interval: Duration::from_secs(default_cache_poll_interval_secs()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     pub profiles: Vec<ConnectionProfile>,
@@ -94,6 +132,17 @@ pub struct Config {
     /// About dialog can still name the last check after a restart.
     #[serde(default)]
     pub update_last_check: Option<u64>,
+    /// Maximum idle time for an unreferenced spool buffer, in seconds.
+    /// Zero disables the age rule.
+    #[serde(default = "default_cache_max_age_secs")]
+    pub cache_max_age_secs: u64,
+    /// Maximum total bytes of reclaimable spool buffers, in MiB. Zero disables
+    /// the size cap. Queued uploads are never counted as reclaimable.
+    #[serde(default = "default_cache_max_size_mib")]
+    pub cache_max_size_mib: u64,
+    /// Interval between spool sweeps in the mount process, in seconds.
+    #[serde(default = "default_cache_poll_interval_secs")]
+    pub cache_poll_interval_secs: u64,
 }
 
 impl Default for Config {
@@ -108,11 +157,25 @@ impl Default for Config {
             update_enabled: default_update_enabled(),
             update_skipped_tag: String::new(),
             update_last_check: None,
+            cache_max_age_secs: default_cache_max_age_secs(),
+            cache_max_size_mib: default_cache_max_size_mib(),
+            cache_poll_interval_secs: default_cache_poll_interval_secs(),
         }
     }
 }
 
 impl Config {
+    /// Resolve the persisted numbers into a spool sweep policy.
+    pub fn cache_policy(&self) -> CachePolicy {
+        CachePolicy {
+            max_age: (self.cache_max_age_secs > 0)
+                .then(|| Duration::from_secs(self.cache_max_age_secs)),
+            max_bytes: (self.cache_max_size_mib > 0)
+                .then(|| self.cache_max_size_mib.saturating_mul(1024 * 1024)),
+            poll_interval: Duration::from_secs(self.cache_poll_interval_secs.max(1)),
+        }
+    }
+
     pub fn current(&self) -> Option<&ConnectionProfile> {
         self.profiles.get(self.last_profile)
     }
@@ -385,10 +448,11 @@ pub fn save(config: &Config) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::Duration;
 
     use super::{
-        Config, FILE_NAME, ThemeChoice, assign_drive, config_path, decode_config, encode_config,
-        valid_letter,
+        CachePolicy, Config, FILE_NAME, ThemeChoice, assign_drive, config_path, decode_config,
+        encode_config, valid_letter,
     };
     use crate::webdav::{AuthKind, ConnectionProfile};
 
@@ -769,5 +833,36 @@ mod tests {
         assert_eq!(valid_letter("X:\\"), None);
         assert_eq!(valid_letter("1:"), None);
         assert_eq!(valid_letter(""), None);
+    }
+
+    #[test]
+    fn cache_policy_defaults_apply_to_legacy_configs() {
+        let legacy = r#"{"profiles":[],"last_profile":0}"#;
+        let config: Config = serde_json::from_str(legacy).expect("legacy config");
+        assert_eq!(config.cache_max_age_secs, 3600);
+        assert_eq!(config.cache_max_size_mib, 1024);
+        assert_eq!(config.cache_poll_interval_secs, 60);
+        assert_eq!(
+            config.cache_policy(),
+            CachePolicy {
+                max_age: Some(Duration::from_secs(3600)),
+                max_bytes: Some(1024 * 1024 * 1024),
+                poll_interval: Duration::from_secs(60),
+            }
+        );
+    }
+
+    #[test]
+    fn cache_policy_zero_values_disable_only_those_rules() {
+        let config = Config {
+            cache_max_age_secs: 0,
+            cache_max_size_mib: 512,
+            cache_poll_interval_secs: 0,
+            ..Default::default()
+        };
+        let policy = config.cache_policy();
+        assert_eq!(policy.max_age, None);
+        assert_eq!(policy.max_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(policy.poll_interval, Duration::from_secs(1));
     }
 }
