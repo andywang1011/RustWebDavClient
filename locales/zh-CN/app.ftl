@@ -307,6 +307,8 @@ dav-invalid-method = 无效的 HTTP 方法
 dav-url-scheme = 仅支持 http:// 或 https:// 地址
 dav-xml-multistatus = 期望 multistatus，实际得到 { $actual }
 dav-cache-name-invalid = 写入缓存文件名无效
+dav-missing-tus-location = tus 上传创建成功但服务器未返回 Location 头
+dav-tus-offset-stalled = tus 上传偏移没有前进
 
 # ---- 挂载与守护错误前缀 -------------------------------------------------
 err-locate-exe = 无法定位程序文件：{ $error }

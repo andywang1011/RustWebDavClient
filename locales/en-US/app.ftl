@@ -307,6 +307,8 @@ dav-invalid-method = Invalid HTTP method
 dav-url-scheme = Only http:// and https:// addresses are supported
 dav-xml-multistatus = Expected multistatus, got { $actual }
 dav-cache-name-invalid = Invalid write-cache file name
+dav-missing-tus-location = tus upload was created without a Location header
+dav-tus-offset-stalled = tus upload offset did not advance
 
 # ---- Mount and supervisor error prefixes --------------------------------
 err-locate-exe = Cannot locate the program file: { $error }

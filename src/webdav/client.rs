@@ -1,18 +1,23 @@
 //! Blocking WebDAV client. All network work runs on a background thread; the
 //! UI only submits jobs and receives typed results.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use cpui::t;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::{Method, Url};
+use sha2::{Digest, Sha256};
 
 use super::error::DavError;
-use super::model::{AuthKind, ConnectionProfile, DavItem};
+use super::model::{AuthKind, ConnectionProfile, DavItem, WebDavVendor};
 use super::path::{decode_href, encode_path, normalize};
 use super::xml::{PROPFIND_BODY, parse_multistatus};
+
+/// Chunk size for vendor-specific resumable uploads (10 MiB), matching
+/// rclone's Nextcloud default and ownCloud Infinite Scale's fixed tus size.
+const CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 
 fn method(name: &[u8]) -> Result<Method, DavError> {
     Method::from_bytes(name).map_err(|_| DavError::Protocol(t!("dav-invalid-method").to_string()))
@@ -194,14 +199,28 @@ impl DavClient {
         Ok(written)
     }
 
-    /// Upload a local file with `PUT`. Files above 32 MiB are streamed to keep
-    /// memory use bounded; smaller files report byte-accurate progress.
+    /// Upload a local file. Files above 10 MiB use the vendor's chunked
+    /// protocol when the server type supports one; everything else uses a
+    /// single `PUT` (streamed above 32 MiB to keep memory use bounded).
     pub fn upload<F>(&self, remote: &str, local: &Path, mut progress: F) -> Result<(), DavError>
     where
         F: FnMut(u64, u64),
     {
         let metadata = std::fs::metadata(local)?;
         let total = metadata.len();
+        if total > CHUNK_SIZE {
+            match self.profile.vendor {
+                WebDavVendor::Nextcloud => {
+                    if let Some(root) = self.nextcloud_chunks_root() {
+                        return self.upload_nextcloud(remote, local, total, &root, &mut progress);
+                    }
+                }
+                WebDavVendor::Infinitescale => {
+                    return self.upload_tus(remote, local, total, &mut progress);
+                }
+                _ => {}
+            }
+        }
         let url = self.url(remote)?;
         let content_type = guess_content_type(local);
 
@@ -211,11 +230,8 @@ impl DavClient {
         // OwnCloud-family servers (and Fastmail / rclone serve) restore the
         // original modification time when PUT carries X-OC-Mtime in Unix
         // seconds. Only send it for vendors known to honour the header.
-        if self.profile.vendor.supports_oc_mtime()
-            && let Ok(modified) = metadata.modified()
-            && let Ok(elapsed) = modified.duration_since(UNIX_EPOCH)
-        {
-            request = request.header("X-OC-Mtime", elapsed.as_secs().to_string());
+        if let Some(mtime) = self.oc_mtime(&metadata) {
+            request = request.header("X-OC-Mtime", mtime);
         }
         let response = if total <= 32 * 1024 * 1024 {
             let data = std::fs::read(local)?;
@@ -350,6 +366,262 @@ impl DavClient {
             normalize(&decoded)
         }
     }
+
+    /// Unix-second modification time for vendors that honour `X-OC-Mtime`.
+    fn oc_mtime(&self, metadata: &std::fs::Metadata) -> Option<String> {
+        if !self.profile.vendor.supports_oc_mtime() {
+            return None;
+        }
+        let elapsed = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some(elapsed.as_secs().to_string())
+    }
+
+    /// Derive `/dav/uploads/<user>/` from a Nextcloud `/dav/files/<user>`
+    /// endpoint, mirroring rclone's `nextCloudURLRegex`. Other URL layouts
+    /// return `None` so the caller falls back to plain `PUT`.
+    fn nextcloud_chunks_root(&self) -> Option<Url> {
+        const MARKER: &str = "/dav/files/";
+        let path = self.base.path();
+        let pos = path.find(MARKER)?;
+        let prefix = &path[..pos];
+        let user = path[pos + MARKER.len()..].split('/').next()?;
+        if user.is_empty() {
+            return None;
+        }
+        let mut url = self.base.clone();
+        url.set_path(&format!("{prefix}/dav/uploads/{user}/"));
+        url.set_query(None);
+        url.set_fragment(None);
+        Some(url)
+    }
+
+    /// URL of a remote path's parent collection, used as the tus creation target.
+    fn parent_url(&self, remote: &str) -> Result<Url, DavError> {
+        let normalized = normalize(remote);
+        let parent = match normalized.rsplit_once('/') {
+            Some((parent, _)) => format!("{parent}/"),
+            None => "/".to_owned(),
+        };
+        self.url(&parent)
+    }
+
+    /// Nextcloud chunked upload: MKCOL a temporary directory, PUT numbered
+    /// 10 MiB chunks, then MOVE `.file` to the final destination with
+    /// `X-OC-Mtime`. The temporary directory is purged before and after.
+    fn upload_nextcloud(
+        &self,
+        remote: &str,
+        local: &Path,
+        total: u64,
+        chunks_root: &Url,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), DavError> {
+        let metadata = std::fs::metadata(local)?;
+        let upload_dir = nextcloud_upload_dir(remote);
+        let dir_url = chunks_root.join(&format!("{upload_dir}/"))?;
+
+        let purge = self
+            .auth(self.http.request(method(b"DELETE")?, dir_url.clone()))
+            .send()?;
+        if purge.status().as_u16() != 404 {
+            check_status(&purge, "DELETE")?;
+        }
+        let mkcol = self
+            .auth(self.http.request(method(b"MKCOL")?, dir_url.clone()))
+            .send()?;
+        check_status(&mkcol, "MKCOL")?;
+
+        let result =
+            self.upload_nextcloud_chunks(remote, local, total, chunks_root, &metadata, progress);
+
+        // Best-effort cleanup; the result of the upload takes precedence.
+        let _ = self
+            .auth(self.http.request(method(b"DELETE")?, dir_url))
+            .send();
+        result
+    }
+
+    fn upload_nextcloud_chunks(
+        &self,
+        remote: &str,
+        local: &Path,
+        total: u64,
+        chunks_root: &Url,
+        metadata: &std::fs::Metadata,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), DavError> {
+        let upload_dir = nextcloud_upload_dir(remote);
+        let mut file = std::fs::File::open(local)?;
+        let mut offset = 0u64;
+        progress(0, total);
+        while offset < total {
+            let size = (total - offset).min(CHUNK_SIZE) as usize;
+            let mut buf = vec![0u8; size];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf)?;
+            let end = offset + size as u64 - 1;
+            let chunk_url = chunks_root.join(&format!("{upload_dir}/{offset:015}-{end:015}"))?;
+            let response = self
+                .auth(self.http.put(chunk_url))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(buf)
+                .send()?;
+            check_status(&response, "PUT")?;
+            offset += size as u64;
+            progress(offset, total);
+        }
+
+        let merge_url = chunks_root.join(&format!("{upload_dir}/.file"))?;
+        let destination = self.url(remote)?;
+        let mtime = self.oc_mtime(metadata);
+        let mut sleep = Duration::from_secs(5);
+        let mut was_locked = false;
+        let mut attempts = 0u32;
+        loop {
+            let mut request = self
+                .auth(self.http.request(method(b"MOVE")?, merge_url.clone()))
+                .header("Destination", destination.as_str());
+            if let Some(mtime) = &mtime {
+                request = request.header("X-OC-Mtime", mtime);
+            }
+            let response = request.send()?;
+            let status = response.status().as_u16();
+            if status == 423 && attempts < 5 {
+                was_locked = true;
+                attempts += 1;
+                std::thread::sleep(sleep);
+                sleep = (sleep * 2).min(Duration::from_secs(60));
+                continue;
+            }
+            // Nextcloud may return 404 after a 423 while chunks are still merging.
+            if status == 404 && was_locked {
+                break;
+            }
+            check_status(&response, "MOVE")?;
+            break;
+        }
+        progress(total, total);
+        Ok(())
+    }
+
+    /// tus 1.0.0 upload for ownCloud Infinite Scale: POST creation metadata
+    /// to the parent collection, then PATCH 10 MiB chunks at the returned
+    /// `Location` until `Upload-Offset` reaches the file size.
+    fn upload_tus(
+        &self,
+        remote: &str,
+        local: &Path,
+        total: u64,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), DavError> {
+        let metadata = std::fs::metadata(local)?;
+        let content_type = guess_content_type(local);
+        let filename = Path::new(remote)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("upload");
+        let mtime = self.oc_mtime(&metadata).unwrap_or_default();
+        let encoded_metadata = format!(
+            "filename {},mtime {},filetype {}",
+            base64_encode(filename.as_bytes()),
+            base64_encode(mtime.as_bytes()),
+            base64_encode(content_type.as_bytes()),
+        );
+        let create = self
+            .auth(
+                self.http
+                    .request(method(b"POST")?, self.parent_url(remote)?),
+            )
+            .header("Tus-Resumable", "1.0.0")
+            .header("Upload-Length", total.to_string())
+            .header("Upload-Metadata", encoded_metadata)
+            .header("Content-Length", "0")
+            .send()?;
+        if create.status().as_u16() != 201 {
+            return Err(http_error(&create, "POST"));
+        }
+        let location = create
+            .headers()
+            .get("Location")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| DavError::Protocol(t!("dav-missing-tus-location").to_string()))?;
+        let upload_url = self.base.join(location)?;
+
+        let mut file = std::fs::File::open(local)?;
+        let mut offset = 0u64;
+        progress(0, total);
+        while offset < total {
+            let size = (total - offset).min(CHUNK_SIZE) as usize;
+            let mut buf = vec![0u8; size];
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(&mut buf)?;
+            let response = self
+                .auth(self.http.request(method(b"PATCH")?, upload_url.clone()))
+                .header("Tus-Resumable", "1.0.0")
+                .header("Upload-Offset", offset.to_string())
+                .header("filetype", content_type)
+                .header("Content-Type", "application/offset+octet-stream")
+                .body(buf)
+                .send()?;
+            if response.status().as_u16() != 204 {
+                return Err(http_error(&response, "PATCH"));
+            }
+            let next = response
+                .headers()
+                .get("Upload-Offset")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(offset + size as u64);
+            if next <= offset {
+                return Err(DavError::Protocol(t!("dav-tus-offset-stalled").to_string()));
+            }
+            offset = next;
+            progress(offset, total);
+        }
+        progress(total, total);
+        Ok(())
+    }
+}
+
+fn nextcloud_upload_dir(remote: &str) -> String {
+    let digest = Sha256::digest(normalize(remote).as_bytes());
+    format!("rwdav-chunked-upload-{digest:x}")
+}
+
+fn http_error(response: &Response, method: &'static str) -> DavError {
+    DavError::Http {
+        status: response.status().as_u16(),
+        method,
+        detail: response
+            .status()
+            .canonical_reason()
+            .unwrap_or("Unknown")
+            .to_owned(),
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn check_status(response: &Response, method: &'static str) -> Result<(), DavError> {
@@ -561,5 +833,253 @@ mod tests {
         let request = server.join().expect("server thread").to_ascii_lowercase();
         assert!(request.contains("x-trace: abc123\r\n"));
         assert!(request.contains("authorization: bearer override\r\n"));
+    }
+
+    fn start_mock_server(
+        expected: usize,
+        handler: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let mut log = Vec::new();
+            let mut buf = [0u8; 8192];
+            for _ in 0..expected {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let header_end;
+                loop {
+                    let n = stream.read(&mut buf).expect("read request");
+                    assert!(n > 0, "unexpected EOF before headers");
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let content_length = head
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                    .and_then(|line| {
+                        line.split_once(':')
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).expect("read body");
+                    assert!(n > 0, "unexpected EOF before body");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let response = handler(&head);
+                stream.write_all(response.as_bytes()).expect("respond");
+                log.push(head);
+            }
+            log
+        });
+        (port, server)
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        let prefix = format!("{}:", name.to_ascii_lowercase());
+        head.lines()
+            .find(|line| line.to_ascii_lowercase().starts_with(&prefix))
+            .and_then(|line| line.split_once(':'))
+            .map(|(_, value)| value.trim().to_owned())
+    }
+
+    fn respond(status: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    #[test]
+    fn nextcloud_chunks_root_requires_dav_files_user_endpoint() {
+        let profile = ConnectionProfile {
+            url: "https://nc.example.com/nextcloud/remote.php/dav/files/alice/sub".into(),
+            vendor: WebDavVendor::Nextcloud,
+            ..Default::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        assert_eq!(
+            client
+                .nextcloud_chunks_root()
+                .expect("chunks root")
+                .as_str(),
+            "https://nc.example.com/nextcloud/remote.php/dav/uploads/alice/"
+        );
+
+        let profile = ConnectionProfile {
+            url: "https://nc.example.com/remote.php/webdav/".into(),
+            vendor: WebDavVendor::Nextcloud,
+            ..Default::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        assert!(client.nextcloud_chunks_root().is_none());
+    }
+
+    #[test]
+    fn base64_encode_produces_tus_metadata_tokens() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"big.bin"), "YmlnLmJpbg==");
+    }
+
+    #[test]
+    fn nextcloud_large_upload_uses_chunked_put_and_move() {
+        let dir = std::env::temp_dir().join(format!("rwdav-nc-chunk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let local = dir.join("big.bin");
+        let tail = b"tail-bytes";
+        let mut data = vec![0xABu8; CHUNK_SIZE as usize + tail.len()];
+        data[CHUNK_SIZE as usize..].copy_from_slice(tail);
+        std::fs::write(&local, &data).expect("write local file");
+        let mtime = std::fs::metadata(&local)
+            .expect("metadata")
+            .modified()
+            .expect("modified")
+            .duration_since(UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_secs()
+            .to_string();
+
+        let (port, server) = start_mock_server(6, |head| {
+            let first_line = head.lines().next().unwrap_or("");
+            if first_line.starts_with("DELETE") {
+                return respond("204 No Content");
+            }
+            if first_line.starts_with("MKCOL") || first_line.starts_with("PUT") {
+                return respond("201 Created");
+            }
+            if first_line.starts_with("MOVE") {
+                return respond("201 Created");
+            }
+            respond("500 Internal Server Error")
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/remote.php/dav/files/alice/"),
+            vendor: WebDavVendor::Nextcloud,
+            ..Default::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        let mut last_progress = (0, 0);
+        client
+            .upload("/big.bin", &local, |done, total| {
+                last_progress = (done, total)
+            })
+            .expect("chunked upload");
+        let log = server.join().expect("server thread");
+        assert_eq!(last_progress, (data.len() as u64, data.len() as u64));
+
+        assert!(log[0].starts_with("DELETE /remote.php/dav/uploads/alice/rwdav-chunked-upload-"));
+        assert!(log[1].starts_with("MKCOL /remote.php/dav/uploads/alice/rwdav-chunked-upload-"));
+        assert!(log[2].contains(&format!("{:015}-{:015}", 0, CHUNK_SIZE - 1)));
+        assert!(log[3].contains(&format!("{:015}-{:015}", CHUNK_SIZE, data.len() as u64 - 1)));
+        assert_eq!(
+            header_value(&log[2], "Content-Type").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        assert!(log[4].starts_with("MOVE /remote.php/dav/uploads/alice/rwdav-chunked-upload-"));
+        assert!(log[4].contains("/.file HTTP/1.1"));
+        assert_eq!(
+            header_value(&log[4], "Destination").as_deref(),
+            Some(format!("http://127.0.0.1:{port}/remote.php/dav/files/alice/big.bin").as_str())
+        );
+        assert_eq!(
+            header_value(&log[4], "X-OC-Mtime").as_deref(),
+            Some(mtime.as_str())
+        );
+        assert!(log[5].starts_with("DELETE /remote.php/dav/uploads/alice/"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn infinitescale_large_upload_uses_tus_post_and_patch() {
+        let dir = std::env::temp_dir().join(format!("rwdav-tus-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let local = dir.join("big.bin");
+        let data = vec![0xCDu8; CHUNK_SIZE as usize + 8];
+        std::fs::write(&local, &data).expect("write local file");
+        let mtime = std::fs::metadata(&local)
+            .expect("metadata")
+            .modified()
+            .expect("modified")
+            .duration_since(UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_secs()
+            .to_string();
+
+        let (port, server) = start_mock_server(3, |head| {
+            let first_line = head.lines().next().unwrap_or("");
+            if first_line.starts_with("POST") {
+                return "HTTP/1.1 201 Created\r\nLocation: /tus/uploads/12345\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
+            }
+            if first_line.starts_with("PATCH") {
+                let offset = header_value(head, "Upload-Offset")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let size = header_value(head, "Content-Length")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return format!(
+                    "HTTP/1.1 204 No Content\r\nUpload-Offset: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    offset + size
+                );
+            }
+            respond("500 Internal Server Error")
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/dav/"),
+            vendor: WebDavVendor::Infinitescale,
+            ..Default::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        let mut last_progress = (0, 0);
+        client
+            .upload("/big.bin", &local, |done, total| {
+                last_progress = (done, total)
+            })
+            .expect("tus upload");
+        let log = server.join().expect("server thread");
+        assert_eq!(last_progress, (data.len() as u64, data.len() as u64));
+
+        assert!(log[0].starts_with("POST /dav/ HTTP/1.1"));
+        assert_eq!(
+            header_value(&log[0], "Tus-Resumable").as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            header_value(&log[0], "Upload-Length").as_deref(),
+            Some(data.len().to_string().as_str())
+        );
+        assert_eq!(
+            header_value(&log[0], "Upload-Metadata").as_deref(),
+            Some(
+                format!(
+                    "filename {},mtime {},filetype {}",
+                    base64_encode(b"big.bin"),
+                    base64_encode(mtime.as_bytes()),
+                    base64_encode(b"application/octet-stream")
+                )
+                .as_str()
+            )
+        );
+        assert!(log[1].starts_with("PATCH /tus/uploads/12345 HTTP/1.1"));
+        assert_eq!(header_value(&log[1], "Upload-Offset").as_deref(), Some("0"));
+        assert_eq!(
+            header_value(&log[1], "Content-Type").as_deref(),
+            Some("application/offset+octet-stream")
+        );
+        assert_eq!(
+            header_value(&log[2], "Upload-Offset").as_deref(),
+            Some("10485760")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
