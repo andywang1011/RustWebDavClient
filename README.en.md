@@ -28,7 +28,7 @@ The service list shows one WebDAV service per card. Badges and borders distingui
   <img src="assets/screenshots/services-dark.png" alt="Service list in dark theme" width="49%" />
 </p>
 
-The file browser and service configuration form. The table supports sorting, filtering, and column resizing; the configuration form arranges fields in pairs for address, authentication, name, and drive letter.
+The file browser and service configuration form. The table supports sorting, filtering, and column resizing; the configuration form uses a two-column layout that pairs address with authentication, server type with name, username with password, and drive letter with security options.
 
 <p align="center">
   <img src="assets/screenshots/browser-light.png" alt="File browser" width="49%" />
@@ -37,20 +37,20 @@ The file browser and service configuration form. The table supports sorting, fil
 
 ## Advantages
 
-The following figures come from actual build artifacts and runtime measurements on 2026-12-07, using a Windows x64 Release build. GUI figures were sampled four seconds after startup, and the mount process was sampled after the drive letter became available.
+The following figures come from actual build artifacts and runtime measurements on 2026-12-24, using a Windows x64 Release build. GUI figures were sampled four seconds after startup with three services configured and Auto Mount off for all of them, and the mount process was sampled after the drive letter became available.
 
 | Metric | GUI process (idle) | Mount process (mounted) | Supervisor daemon (`--autostart`) |
 | --- | --- | --- | --- |
-| Executable size | about 8.9 MB | about 9.3 MB | same as the mount process |
-| Working Set | 24.4 MB (default build) / 24.5 MB (WinFsp build) | 17.4 MB | 12.6 MB |
-| Private Bytes | 5.1 MB | 4.6 MB | 3.0 MB |
-| Handles / threads | 249 / 10 | 188 / 13 | 150 / 1 |
+| Executable size | about 10.9 MB | same as the GUI process | same as the GUI process |
+| Working Set | 33.0 MB | 17.1 MB | 13.5 MB |
+| Private Bytes | 5.8 MB | 4.4 MB | 3.1 MB |
+| Handles / threads | 280 / 12 | 188 / 13 | 156 / 1 |
 
-The three process roles are separated. The GUI consumes memory only while it runs in the foreground. Each mount point is hosted by its own process. The supervisor daemon exists only when Auto Mount is enabled; it is very light at about 3 MB of private bytes and remounts services after network recovery or a child-process crash.
+The three process roles are separated. The GUI consumes memory only while it runs in the foreground. Each mount point is hosted by its own process. The supervisor daemon exists only when Auto Mount is enabled; it is very light at about 3.1 MB of private bytes and remounts services after network recovery or a child-process crash.
 
-- **Small program**: the single executable is about 9 MB. No installer is required, so it can be copied into any directory and run there. The configuration file sits beside the executable, which supports portable deployment and use across machines.
-- **Few runtime dependencies**: the import table contains only Windows system DLLs and the MSVC runtime (`VCRUNTIME140.dll`, `api-ms-win-crt-*`). The program does not need Python, .NET, Java, or Node.js runtimes. The WinFsp build delay-loads `winfsp-x64.dll`; that DLL is not loaded when no network drive is mounted, and WinFsp does not need to be installed for file browsing alone.
-- **Low memory usage**: the idle GUI uses about 5 MB of private committed memory and about 24 MB of Working Set. Working Set includes DLL pages shared with the system, while Private Bytes represents memory privately committed by the process.
+- **Small program**: the single executable is about 10.9 MB. No installer is required, so it can be copied into any directory and run there. The configuration file sits beside the executable, which supports portable deployment and use across machines.
+- **Few runtime dependencies**: the import table contains only Windows system DLLs and the MSVC runtime (`VCRUNTIME140.dll`, `api-ms-win-crt-*`). The program does not need Python, .NET, Java, or Node.js runtimes. It delay-loads `winfsp-x64.dll`; that DLL is not loaded when no network drive is mounted, and WinFsp does not need to be installed for file browsing alone.
+- **Low memory usage**: the idle GUI uses about 5.8 MB of private committed memory and about 33 MB of Working Set. Working Set includes DLL pages shared with the system, while Private Bytes represents memory privately committed by the process.
 - **No GPU dependency**: the GUI is based on the cpui immediate-mode framework and renders on the CPU, so it also works in remote desktop sessions, virtual machines, and other environments without graphics acceleration.
 - **Resident only when needed**: the supervisor daemon is registered only when Auto Mount is enabled. File browsing alone does not create extra background processes.
 
