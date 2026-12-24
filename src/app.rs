@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cpui::{
@@ -101,6 +102,19 @@ fn validate_save_url(input: &str) -> Result<(), SaveUrlError> {
         return Err(SaveUrlError::MissingTrailingSlash);
     }
     Ok(())
+}
+
+/// Remote target carried by `Job::Upload`.
+///
+/// `upload_tree` appends the local folder's own name to `remote_parent`, so a
+/// directory job receives the parent collection; single files need the
+/// complete target path here.
+fn upload_remote_target(parent: &str, name: &str, is_dir: bool) -> String {
+    if is_dir {
+        parent.to_owned()
+    } else {
+        join(parent, name)
+    }
 }
 
 fn nearest_choice(choices: &[(&str, u64)], value: u64) -> usize {
@@ -585,6 +599,14 @@ pub struct ClientApp {
     // Operation status
     busy: Option<String>,
     progress: Option<(u64, u64)>,
+    /// Counts of files and directories completed by the active tree download.
+    download_tree_counts: Option<(u64, u64)>,
+    /// Cancellation flag shared with the worker for the active download.
+    download_cancel: Option<Arc<AtomicBool>>,
+    download_progress_id: u64,
+    /// Symmetric state for a recursive folder upload.
+    upload_tree_counts: Option<(u64, u64)>,
+    upload_cancel: Option<Arc<AtomicBool>>,
     status: String,
 
     // Dialog fields
@@ -604,6 +626,7 @@ pub struct ClientApp {
 
     // File dialogs are asynchronous; flags prevent duplicate submissions.
     want_upload: bool,
+    want_upload_folder: bool,
     download_target: Option<usize>,
     upload_progress_id: u64,
 
@@ -687,6 +710,11 @@ impl ClientApp {
             browser_column_widths: Vec::new(),
             busy: None,
             progress: None,
+            download_tree_counts: None,
+            download_cancel: None,
+            download_progress_id: 0,
+            upload_tree_counts: None,
+            upload_cancel: None,
             status: t!("status-ready").to_string(),
             new_folder_name: String::new(),
             rename_name: String::new(),
@@ -697,6 +725,7 @@ impl ClientApp {
             winfsp_prompt_seen: false,
             winfsp_installing: false,
             want_upload: false,
+            want_upload_folder: false,
             download_target: None,
             upload_progress_id: 0,
             notifications: None,
@@ -791,7 +820,11 @@ impl ClientApp {
         }
         self.status = match crate::mount::request_cache_refresh(id) {
             Ok(()) => t!("status-refresh-requested").to_string(),
-            Err(error) => t!("status-refresh-failed", error = &error.to_string()).to_string(),
+            Err(error) => {
+                let error = error.to_string();
+                Self::log_ui_error("cache-refresh", &error);
+                t!("status-refresh-failed", error = &error).to_string()
+            }
         };
     }
 
@@ -817,6 +850,7 @@ impl ClientApp {
         if self.mount_states.contains_key(id)
             && let Err(error) = self.unmount_service(id)
         {
+            Self::log_ui_error("delete-unmount", &error);
             self.status = t!("status-delete-unmount-failed", error = &error).to_string();
             return;
         }
@@ -824,7 +858,9 @@ impl ClientApp {
             return;
         };
         if let Err(error) = config::save(&self.config) {
-            self.status = t!("status-delete-failed", error = &error.to_string()).to_string();
+            let error = error.to_string();
+            Self::log_ui_error("delete-service", &error);
+            self.status = t!("status-delete-failed", error = &error).to_string();
             // Keep the in-memory removal visible, but tell the user that a
             // restart will bring the service back.
             self.config.profiles.push(removed);
@@ -904,7 +940,9 @@ impl ClientApp {
                 true
             }
             Err(error) => {
-                self.status = t!("status-save-failed", error = &error.to_string()).to_string();
+                let error = error.to_string();
+                Self::log_ui_error("save-service", &error);
+                self.status = t!("status-save-failed", error = &error).to_string();
                 false
             }
         }
@@ -971,7 +1009,9 @@ impl ClientApp {
             self.status = t!("status-cache-mode-set", mode = wanted.label()).to_string();
         }
         if changed && let Err(error) = config::save(&self.config) {
-            self.status = t!("status-save-failed", error = &error.to_string()).to_string();
+            let error = error.to_string();
+            Self::log_ui_error("apply-cache-mode", &error);
+            self.status = t!("status-save-failed", error = &error).to_string();
         }
     }
 
@@ -1064,6 +1104,7 @@ impl ClientApp {
                 self.settle_until = Some(Instant::now() + SETTLE_REPAINT);
             }
             Err(error) => {
+                Self::log_ui_error("mount-spawn", &error);
                 self.status = t!("status-mount-spawn-failed", error = &error).to_string();
                 self.queue_failure_toast(id, &name, ErrorCategory::Other, &error);
             }
@@ -1110,9 +1151,10 @@ impl ClientApp {
                         // Keep memory and disk consistent so a later restart
                         // does not silently re-enable the service.
                         let _ = self.config.set_auto_mount(id, was_auto);
+                        let error = error.to_string();
+                        Self::log_ui_error("unmount-auto-off", &error);
                         self.status =
-                            t!("status-unmount-auto-off-failed", error = &error.to_string())
-                                .to_string();
+                            t!("status-unmount-auto-off-failed", error = &error).to_string();
                     }
                 }
                 // Wake the supervisor at once so it retires this service
@@ -1161,7 +1203,10 @@ impl ClientApp {
                     self.status = t!("status-supervisor-started").to_string();
                 }
             }
-            Err(error) => self.status = t!("status-supervisor-failed", error = &error).to_string(),
+            Err(error) => {
+                Self::log_ui_error("supervisor", &error);
+                self.status = t!("status-supervisor-failed", error = &error).to_string()
+            }
         }
     }
 
@@ -1174,8 +1219,10 @@ impl ClientApp {
         match config::save(&self.config) {
             Ok(()) => self.status = t!("status-winfsp-declined").to_string(),
             Err(error) => {
+                let error = error.to_string();
+                Self::log_ui_error("winfsp-decline-save", &error);
                 self.status =
-                    t!("status-preferences-save-failed", error = &error.to_string()).to_string()
+                    t!("status-preferences-save-failed", error = &error).to_string()
             }
         }
     }
@@ -1183,6 +1230,12 @@ impl ClientApp {
     fn report_worker_submit_failure(&mut self) {
         self.busy = None;
         self.status = t!("status-ui-not-ready").to_string();
+    }
+
+    /// Record a UI-thread failure in the structured `[APP]` event log.
+    /// `self.status` is display-only and does not persist across restarts.
+    fn log_ui_error(context: &str, error: &str) {
+        crate::diag::log_json("app-error", None, &format!("{context}: {error}"));
     }
 
     /// Persist the moment of a completed check. Every outcome — success,
@@ -1195,7 +1248,7 @@ impl ClientApp {
             .unwrap_or(0);
         self.config.update_last_check = Some(now);
         if let Err(error) = config::save(&self.config) {
-            crate::diag::log_info(&format!("UPDATE timestamp save failed: {error}"));
+            crate::diag::log_json("update-timestamp-error", None, &format!("UPDATE timestamp save failed: {error}"));
         }
     }
 
@@ -1227,7 +1280,7 @@ impl ClientApp {
         if let Some(notifications) = &self.notifications
             && let Err(error) = notifications.send("update-available", notification)
         {
-            crate::diag::log_info(&format!("UPDATE notification failed: {error}"));
+            crate::diag::log_json("update-notify-error", None, &format!("UPDATE notification failed: {error}"));
         }
     }
 
@@ -1237,7 +1290,7 @@ impl ClientApp {
     fn set_ignored_update(&mut self, tag: &str) {
         self.config.update_skipped_tag = tag.to_owned();
         if let Err(error) = config::save(&self.config) {
-            crate::diag::log_info(&format!("UPDATE ignore save failed: {error}"));
+            crate::diag::log_json("update-ignore-error", None, &format!("UPDATE ignore save failed: {error}"));
         }
         // Reflect the choice immediately without waiting for another check.
         let checked_at = Instant::now();
@@ -1371,6 +1424,7 @@ impl ClientApp {
             .unwrap_or_default();
         if was_mounted && old_drive.as_deref() != Some(new_drive.as_str()) {
             if let Err(error) = self.unmount_service_for_remount(&saved_id) {
+                Self::log_ui_error("remount-unmount", &error);
                 self.status = t!("status-remount-failed", error = &error).to_string();
                 return true;
             }
@@ -1719,10 +1773,15 @@ impl ClientApp {
         let Some(item) = self.items.get(index) else {
             return;
         };
-        if local.is_dir() {
+        let is_dir = item.is_dir;
+        if !is_dir && local.is_dir() {
             local.push(&item.name);
         }
         let id = self.worker.as_mut().map(|w| w.next_id()).unwrap_or(0);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.download_cancel = Some(cancel.clone());
+        self.download_progress_id = id;
+        self.download_tree_counts = if is_dir { Some((0, 0)) } else { None };
         self.busy = Some(t!("status-downloading", name = &item.name).to_string());
         self.progress = Some((0, 0));
         if let Some(worker) = &mut self.worker
@@ -1732,10 +1791,21 @@ impl ClientApp {
                     client,
                     remote: item.path.clone(),
                     local,
+                    is_dir,
+                    cancel,
                 })
                 .is_err()
         {
+            self.download_cancel = None;
+            self.download_tree_counts = None;
             self.report_worker_submit_failure();
+        }
+    }
+
+    fn cancel_download(&mut self) {
+        if let Some(flag) = self.download_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+            self.busy = Some(t!("status-cancelling-download").to_string());
         }
     }
 
@@ -1743,6 +1813,9 @@ impl ClientApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.upload_cancel = Some(cancel.clone());
+        let mut has_dir = false;
         for path in paths {
             let name = path
                 .file_name()
@@ -1751,6 +1824,9 @@ impl ClientApp {
             if name.is_empty() {
                 continue;
             }
+            let is_dir = path.is_dir();
+            has_dir |= is_dir;
+            let remote = upload_remote_target(&self.path, &name, is_dir);
             let id = self.worker.as_mut().map(|w| w.next_id()).unwrap_or(0);
             self.upload_progress_id = id;
             self.busy = Some(t!("status-uploading", name = &name).to_string());
@@ -1760,13 +1836,23 @@ impl ClientApp {
                     .submit(Job::Upload {
                         id,
                         client: client.clone(),
-                        remote: join(&self.path, &name),
+                        remote,
                         local: path,
+                        is_dir,
+                        cancel: cancel.clone(),
                     })
                     .is_err()
             {
                 self.report_worker_submit_failure();
             }
+        }
+        self.upload_tree_counts = if has_dir { Some((0, 0)) } else { None };
+    }
+
+    fn cancel_upload(&mut self) {
+        if let Some(flag) = self.upload_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+            self.busy = Some(t!("status-cancelling-upload").to_string());
         }
     }
 
@@ -2001,7 +2087,7 @@ impl ClientApp {
                                 };
                             }
                             Err(error) => {
-                                crate::diag::log_info(&format!("UPDATE invalid version: {error}"));
+                                crate::diag::log_json("update-version-error", None, &format!("UPDATE invalid version: {error}"));
                                 self.update_status = crate::update::UpdateStatus::Failed {
                                     checked_at: Instant::now(),
                                 };
@@ -2010,7 +2096,7 @@ impl ClientApp {
                         Err(error) => {
                             // Network failures, rate limits and HTTP errors are
                             // silent by design: only the log records them.
-                            crate::diag::log_info(&format!("UPDATE check failed: {error}"));
+                            crate::diag::log_json("update-check-error", None, &format!("UPDATE check failed: {error}"));
                             self.update_status = crate::update::UpdateStatus::Failed {
                                 checked_at: Instant::now(),
                             };
@@ -2051,26 +2137,47 @@ impl ClientApp {
                         Err(error) => self.status = error,
                     }
                 }
-                Event::Downloaded { result, local } => {
+                Event::Downloaded {
+                    id,
+                    result,
+                    local,
+                    summary,
+                } => {
+                    if id == self.download_progress_id {
+                        self.download_cancel = None;
+                        self.download_tree_counts = None;
+                    }
                     self.busy = None;
                     self.progress = None;
                     match result {
                         Ok(_) => {
-                            self.status = t!("status-saved-to", path = &local.display().to_string())
-                                .to_string()
+                            self.status = summary.unwrap_or_else(|| {
+                                t!("status-saved-to", path = &local.display().to_string())
+                                    .to_string()
+                            })
                         }
-                        Err(error) => self.status = error,
+                        Err(error) => self.status = summary.unwrap_or(error),
                     }
                 }
-                Event::Uploaded { result, name } => {
+                Event::Uploaded {
+                    id,
+                    result,
+                    name,
+                    summary,
+                } => {
+                    if id == self.upload_progress_id {
+                        self.upload_cancel = None;
+                        self.upload_tree_counts = None;
+                    }
                     self.busy = None;
                     self.progress = None;
                     match result {
                         Ok(()) => {
-                            self.status = t!("status-uploaded", name = &name).to_string();
+                            self.status = summary
+                                .unwrap_or_else(|| t!("status-uploaded", name = &name).to_string());
                             self.refresh();
                         }
-                        Err(error) => self.status = error,
+                        Err(error) => self.status = summary.unwrap_or(error),
                     }
                 }
                 Event::Mutated { result, message } => {
@@ -2084,7 +2191,36 @@ impl ClientApp {
                     }
                 }
                 Event::Progress { id, done, total } => {
-                    if id == self.upload_progress_id || self.progress.is_some() {
+                    if id == self.upload_progress_id || id == self.download_progress_id {
+                        self.progress = Some((done, total));
+                    }
+                }
+                Event::TreeProgress {
+                    id,
+                    files,
+                    dirs,
+                    current,
+                    done,
+                    total,
+                } => {
+                    if id == self.download_progress_id {
+                        self.download_tree_counts = Some((files, dirs));
+                        self.busy =
+                            Some(t!("status-downloading", name = &current).to_string());
+                        self.progress = Some((done, total));
+                    }
+                }
+                Event::UploadTreeProgress {
+                    id,
+                    files,
+                    dirs,
+                    current,
+                    done,
+                    total,
+                } => {
+                    if id == self.upload_progress_id {
+                        self.upload_tree_counts = Some((files, dirs));
+                        self.busy = Some(t!("status-uploading", name = &current).to_string());
                         self.progress = Some((done, total));
                     }
                 }
@@ -2138,6 +2274,9 @@ impl ClientApp {
                     }
                     if ui.menu_item(t!("menu-upload-file")).clicked() {
                         self.want_upload = true;
+                    }
+                    if ui.menu_item(t!("menu-upload-folder")).clicked() {
+                        self.want_upload_folder = true;
                     }
                     if ui
                         .menu_item(t!("menu-new-folder"))
@@ -2196,9 +2335,10 @@ impl ClientApp {
                         // must be rebuilt under the new language on next paint.
                         self.time_display_cache.clear();
                         if let Err(error) = config::save(&self.config) {
+                            let error = error.to_string();
+                            Self::log_ui_error("language-save", &error);
                             self.status =
-                                t!("status-preferences-save-failed", error = &error.to_string())
-                                    .to_string();
+                                t!("status-preferences-save-failed", error = &error).to_string();
                         } else {
                             // Cached strings were rendered in the old language;
                             // refresh them on the next frame.
@@ -2250,8 +2390,10 @@ impl ClientApp {
         }
         self.config.theme = choice;
         if let Err(error) = config::save(&self.config) {
+            let error = error.to_string();
+            Self::log_ui_error("theme-save", &error);
             self.status =
-                t!("status-preferences-save-failed", error = &error.to_string()).to_string();
+                t!("status-preferences-save-failed", error = &error).to_string();
         }
     }
 
@@ -2666,9 +2808,10 @@ impl ClientApp {
                             }
                             Err(error) => {
                                 let _ = self.config.set_auto_mount(&service.id, was_auto);
+                                let error = error.to_string();
+                                Self::log_ui_error("auto-mount-save", &error);
                                 self.status =
-                                    t!("status-auto-mount-save-failed", error = &error.to_string())
-                                        .to_string();
+                                    t!("status-auto-mount-save-failed", error = &error).to_string();
                             }
                         }
                     }
@@ -2696,6 +2839,7 @@ impl ClientApp {
                         RowAction::Refresh => self.refresh_cache(&id),
                         RowAction::Unmount => {
                             if let Err(error) = self.unmount_service(&id) {
+                                Self::log_ui_error("unmount", &error);
                                 self.status =
                                     t!("status-unmount-failed", error = &error).to_string();
                             }
@@ -2762,13 +2906,15 @@ impl ClientApp {
                             }
                         }
                         Err(error) => {
+                            let error = error.to_string();
+                            Self::log_ui_error("autostart-save", &error);
                             self.status =
-                                t!("status-autostart-save-failed", error = &error.to_string())
-                                    .to_string();
+                                t!("status-autostart-save-failed", error = &error).to_string();
                         }
                     }
                 }
                 Err(error) => {
+                    Self::log_ui_error("autostart", &error);
                     self.status = t!("status-autostart-failed", error = &error).to_string()
                 }
             }
@@ -2778,7 +2924,9 @@ impl ClientApp {
     /// Persist an immediate change to the global spool cleanup policy.
     fn persist_cache_policy(&mut self) {
         if let Err(error) = config::save(&self.config) {
-            self.status = t!("status-save-failed", error = &error.to_string()).to_string();
+            let error = error.to_string();
+            Self::log_ui_error("cache-policy-save", &error);
+            self.status = t!("status-save-failed", error = &error).to_string();
         }
     }
 
@@ -3183,6 +3331,15 @@ impl ClientApp {
                     self.want_upload = true;
                 }
                 if ui
+                    .button(t!("browse-upload-folder"))
+                    .icon(IconName::Folder)
+                    .outline()
+                    .tooltip(t!("browse-upload-folder-tooltip"))
+                    .clicked()
+                {
+                    self.want_upload_folder = true;
+                }
+                if ui
                     .button(t!("browse-new-folder"))
                     .icon(IconName::FolderPlus)
                     .primary()
@@ -3333,14 +3490,31 @@ impl ClientApp {
                 }
             });
 
-            // Status bar: the current message on the left, progress beside it,
-            // and what is selected on the right.
+            // Status bar: fixed-position controls and counters come first, and
+            // the variable-length message takes the remaining width with
+            // ellipsis truncation so a changing file name never shifts anything.
             ui.separator();
             ui.row().w_fill().gap(12).items_center().children(|ui| {
-                match &self.busy {
-                    Some(busy) => ui.text(busy).text_sm(),
-                    None => ui.text(&self.status).muted().text_sm(),
-                };
+                if self.download_cancel.is_some()
+                    && ui.button(t!("action-cancel-download")).clicked()
+                {
+                    self.cancel_download();
+                }
+                if self.upload_cancel.is_some()
+                    && ui.button(t!("action-cancel-upload")).clicked()
+                {
+                    self.cancel_upload();
+                }
+                if let Some((files, dirs)) = self.download_tree_counts {
+                    ui.text(t!("status-download-tree", files = files, dirs = dirs))
+                        .muted()
+                        .text_sm();
+                }
+                if let Some((files, dirs)) = self.upload_tree_counts {
+                    ui.text(t!("status-upload-tree", files = files, dirs = dirs))
+                        .muted()
+                        .text_sm();
+                }
                 if let Some((done, total)) = self.progress {
                     let fraction = if total == 0 {
                         0.0
@@ -3348,21 +3522,18 @@ impl ClientApp {
                         done as f64 / total as f64
                     };
                     ui.progress(fraction.clamp(0.0, 1.0)).w(160);
-                    ui.text(format_args!("{done} / {total}")).muted().text_sm();
+                    ui.text(format_args!(
+                        "{} / {}",
+                        format_bytes(done),
+                        format_bytes(total)
+                    ))
+                    .muted()
+                    .text_sm();
                 }
-                ui.spacer();
-                if let Some(item) = self.selected_item() {
-                    let fallback = if item.is_dir {
-                        t!("browse-folder").to_string()
-                    } else {
-                        t!("browse-file").to_string()
-                    };
-                    let kind = item.content_type.as_deref().unwrap_or(&fallback);
-                    ui.text(t!("browse-selected", name = &item.name, kind = kind))
-                        .muted()
-                        .text_sm()
-                        .truncate();
-                }
+                match &self.busy {
+                    Some(busy) => ui.text(busy).text_sm().truncate().w_fill(),
+                    None => ui.text(&self.status).muted().text_sm().truncate().w_fill(),
+                };
             });
         });
     }
@@ -3519,7 +3690,7 @@ impl ClientApp {
         if auto_check != self.config.update_enabled {
             self.config.update_enabled = auto_check;
             if let Err(error) = config::save(&self.config) {
-                crate::diag::log_info(&format!("UPDATE switch save failed: {error}"));
+                crate::diag::log_json("update-switch-error", None, &format!("UPDATE switch save failed: {error}"));
             }
         }
         if want_check_now {
@@ -3621,14 +3792,18 @@ impl ClientApp {
                 .get(index)
                 .map(|item| item.name.clone())
                 .unwrap_or_default();
-            if ui
+            ui.open_dialog("delete");
+            let confirmed = ui
                 .alert_dialog("delete", t!("dlg-delete-file-title"))
                 .description(t!("dlg-delete-file-body", name = &name))
                 .cancel(t!("common-cancel"))
                 .confirm(t!("common-delete"))
                 .danger()
-                .confirmed()
-            {
+                .confirmed();
+            if ui.dialog_dismissed("delete") {
+                self.pending_delete = None;
+            }
+            if confirmed {
                 self.delete_selected();
             }
         }
@@ -3704,14 +3879,24 @@ impl ClientApp {
                 self.start_upload(paths);
             }
         }
+        if self.want_upload_folder {
+            ui.show_file_dialog("upload_folder", FileDialog::open_folder());
+            self.want_upload_folder = false;
+        }
+        if let Some(paths) = ui.file_dialog_result("upload_folder") {
+            let paths = paths.to_vec();
+            if !paths.is_empty() {
+                self.start_upload(paths);
+            }
+        }
 
         if let Some(index) = self.download_target {
-            let name = self
-                .items
-                .get(index)
-                .map(|item| item.name.clone())
-                .unwrap_or_else(|| "download.bin".into());
-            ui.show_file_dialog("download", FileDialog::save_file().file_name(name));
+            let dialog = match self.items.get(index) {
+                Some(item) if item.is_dir => FileDialog::open_folder(),
+                Some(item) => FileDialog::save_file().file_name(item.name.clone()),
+                None => FileDialog::save_file().file_name("download.bin"),
+            };
+            ui.show_file_dialog("download", dialog);
             self.download_target = None;
         }
         if let Some([path]) = ui.file_dialog_result("download") {
@@ -3761,7 +3946,7 @@ impl App for ClientApp {
             match Notifications::new("RustWebDavClient", ui.waker()) {
                 Ok(notifications) => self.notifications = Some(notifications),
                 Err(error) => {
-                    crate::diag::log_info(&format!("UPDATE notifications unavailable: {error}"));
+                    crate::diag::log_json("notify-init-error", None, &format!("UPDATE notifications unavailable: {error}"));
                 }
             }
             self.poll_mounts();
@@ -3963,11 +4148,67 @@ mod tests {
         ClientApp, MOUNT_PENDING, Pending, PendingOp, ProbeOutcome, SETTLE_REPAINT, SaveUrlError,
         ServiceRow, ServiceStatus, UNMOUNT_PENDING, View, format_bytes, format_time_cached,
         is_settling, mount_failure_status, mount_success_status, mounted_drive_path, probe_targets,
-        scan_interval, validate_save_url,
+        scan_interval, upload_remote_target, validate_save_url,
     };
     use crate::config::Config;
     use crate::mount::status::{MountState, MountStatus};
     use crate::webdav::{ConnectionProfile, DavItem, ErrorCategory};
+
+    #[test]
+    fn directory_upload_target_does_not_duplicate_folder_name() {
+        let remote = upload_remote_target("/", "WorkBuddy", true);
+        assert_eq!(remote, "/");
+        // `upload_tree` joins the folder's own name onto `remote_parent`.
+        assert_eq!(crate::webdav::join(&remote, "WorkBuddy"), "/WorkBuddy");
+
+        let nested = upload_remote_target("/docs", "WorkBuddy", true);
+        assert_eq!(nested, "/docs");
+        assert_eq!(
+            crate::webdav::join(&nested, "WorkBuddy"),
+            "/docs/WorkBuddy"
+        );
+
+        let file = upload_remote_target("/docs", "a.txt", false);
+        assert_eq!(file, "/docs/a.txt");
+    }
+
+    #[test]
+    fn single_file_upload_keeps_a_cancel_flag() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("rwdav-ui-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").expect("write local file");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+
+        let mut app = ClientApp::new(Config::default());
+        app.worker = Some(crate::worker::Worker::new(cpui::Waker::new(|| {})));
+        app.client = Some(std::sync::Arc::new(
+            crate::webdav::DavClient::connect(&ConnectionProfile {
+                url: format!("http://127.0.0.1:{port}/"),
+                ..Default::default()
+            })
+            .expect("client"),
+        ));
+        app.start_upload(vec![file]);
+        assert!(app.upload_cancel.is_some());
+        assert!(app.upload_tree_counts.is_none());
+        server.join().expect("server thread");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn settle_window_is_active_only_before_deadline() {
@@ -4286,6 +4527,44 @@ mod tests {
         let mut app = ClientApp::new(Config::default());
         render_frame(&mut app);
         assert_eq!(app.view, View::Services);
+    }
+
+    /// The name in `busy` changes on every file; the cancel button, counters
+    /// and progress controls before it must remain at identical pixels.
+    #[test]
+    fn browser_status_bar_controls_do_not_shift_with_file_name_length() {
+        let mut app = ClientApp::new(Config::default());
+        app.view = View::Browser;
+        app.config.update_enabled = false;
+        render_frame(&mut app);
+
+        let capture = |app: &mut ClientApp, name: &str| {
+            app.busy = Some(format!("正在下载 {name}"));
+            app.progress = Some((512 * 1024, 1024 * 1024));
+            app.download_tree_counts = Some((3, 2));
+            app.download_cancel =
+                Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            frame_pixels(app)
+        };
+        let short = capture(&mut app, "a.txt");
+        let long = capture(&mut app, "a_very_long_file_name_that_would_move_controls.txt");
+
+        const WIDTH: usize = 900;
+        const STATUS_ROWS: usize = 40;
+        const FIXED_AREA: usize = 480;
+        let start = (600 - STATUS_ROWS) * WIDTH;
+        let fixed_short: Vec<u32> = short[start..]
+            .chunks(WIDTH)
+            .flat_map(|row| row[..FIXED_AREA].iter().copied())
+            .collect();
+        let fixed_long: Vec<u32> = long[start..]
+            .chunks(WIDTH)
+            .flat_map(|row| row[..FIXED_AREA].iter().copied())
+            .collect();
+        assert_eq!(
+            fixed_short, fixed_long,
+            "status bar controls shifted when the active file name changed"
+        );
     }
 
     fn app_with_drives(drives: &[&str]) -> ClientApp {

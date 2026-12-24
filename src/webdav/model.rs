@@ -198,6 +198,7 @@ pub struct DavItem {
     pub size: Option<u64>,
     /// Raw `DAV:getlastmodified` value; WebDAV servers use several formats.
     pub modified: Option<String>,
+    #[allow(dead_code)]
     pub content_type: Option<String>,
     /// Retained for conditional requests / change tracking.
     #[allow(dead_code)]

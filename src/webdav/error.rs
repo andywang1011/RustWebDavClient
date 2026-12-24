@@ -22,6 +22,8 @@ pub enum DavError {
     Io(String),
     /// A `multistatus` response did not contain the expected `propstat`.
     Protocol(String),
+    /// The user cancelled an in-flight transfer.
+    Cancelled,
 }
 
 impl fmt::Display for DavError {
@@ -46,6 +48,7 @@ impl fmt::Display for DavError {
             DavError::InvalidUrl(e) => write!(f, "{}", t!("dav-invalid-url", error = e)),
             DavError::Io(e) => write!(f, "{}", t!("dav-io-failed", error = e)),
             DavError::Protocol(e) => write!(f, "{}", t!("dav-protocol-failed", error = e)),
+            DavError::Cancelled => write!(f, "{}", t!("dav-cancelled")),
         }
     }
 }

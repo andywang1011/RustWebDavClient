@@ -137,6 +137,29 @@ pub fn log_line(json: &str) {
     logging::append(TAG_AUTOSTART, json);
 }
 
+/// Build one structured event with the same six-field schema as the
+/// `[AUTOSTART]` supervisor events. GUI events have no retry attempt, so
+/// `attempt` stays `null` and optional `id` is emitted as `null` when absent.
+fn event_json(ts: u64, event: &str, id: Option<&str>, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ts": ts,
+        "event": event,
+        "id": id,
+        "attempt": null,
+        "pid": std::process::id(),
+        "message": message,
+    })
+}
+
+/// Append one structured `[APP]` event to today's unified log.
+///
+/// Keeping the same schema as `[AUTOSTART]` lets both GUI and headless
+/// failures be parsed by one reader without tagging GUI errors as autostart.
+pub fn log_json(event: &str, id: Option<&str>, message: &str) {
+    let json = event_json(crate::mount::status::now_secs(), event, id, message);
+    logging::append(TAG_APP, &json.to_string());
+}
+
 /// Log and show an informational result (used by `--install-task` /
 /// `--uninstall-task`, where the user needs to see success as well as failure).
 pub fn show_info(title: &str, message: &str) {
@@ -208,7 +231,7 @@ fn notify_command_args<'a>(kind: &'a str, title: &'a str, message: &'a str) -> [
 
 #[cfg(test)]
 mod tests {
-    use super::{Channel, Level, choose_channel, format_log_line, notify_command_args};
+    use super::{Channel, Level, choose_channel, event_json, format_log_line, notify_command_args};
 
     #[test]
     fn no_gui_always_uses_system_notification() {
@@ -272,5 +295,20 @@ mod tests {
         assert_eq!(Level::Info.kind(), "info");
         assert_eq!(Level::Warning.kind(), "warning");
         assert_eq!(Level::Error.kind(), "error");
+    }
+
+    #[test]
+    fn app_event_json_matches_autostart_schema() {
+        let value = event_json(1_700_000_000, "download-error", Some("3"), "HTTP 409");
+        assert_eq!(value.as_object().expect("object").len(), 6);
+        assert_eq!(value["ts"], 1_700_000_000);
+        assert_eq!(value["event"], "download-error");
+        assert_eq!(value["id"], "3");
+        assert!(value["attempt"].is_null());
+        assert_eq!(value["pid"].as_u64(), Some(std::process::id() as u64));
+        assert_eq!(value["message"], "HTTP 409");
+
+        let anonymous = event_json(1_700_000_000, "connect-error", None, "timeout");
+        assert!(anonymous["id"].is_null());
     }
 }

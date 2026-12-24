@@ -2,11 +2,13 @@
 //! UI only submits jobs and receives typed results.
 
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cpui::t;
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::{Method, Url};
 use sha2::{Digest, Sha256};
 
@@ -19,8 +21,90 @@ use super::xml::{PROPFIND_BODY, parse_multistatus};
 /// rclone's Nextcloud default and ownCloud Infinite Scale's fixed tus size.
 const CHUNK_SIZE: u64 = 10 * 1024 * 1024;
 
+/// Minimum gap between two streaming PUT progress reports.
+const UPLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(80);
+
+/// Shared, thread-safe upload progress callback.
+pub type ProgressCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Streams a file to reqwest while reporting the bytes handed to the socket.
+/// Reqwest reads this reader on its own thread, so the callback must be
+/// `Send + Sync + 'static`; reports are throttled to avoid flooding the UI.
+struct ProgressReader<R> {
+    inner: R,
+    done: u64,
+    total: u64,
+    last_report: Instant,
+    progress: ProgressCallback,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "upload cancelled",
+            ));
+        }
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            self.done += read as u64;
+            let now = Instant::now();
+            if now.duration_since(self.last_report) >= UPLOAD_PROGRESS_INTERVAL {
+                self.last_report = now;
+                (self.progress)(self.done, self.total);
+            }
+        }
+        Ok(read)
+    }
+}
+
 fn method(name: &[u8]) -> Result<Method, DavError> {
     Method::from_bytes(name).map_err(|_| DavError::Protocol(t!("dav-invalid-method").to_string()))
+}
+
+/// Sibling temporary file used while a download is in flight.
+fn part_path(local: &Path) -> PathBuf {
+    let mut name = local
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".into());
+    name.push_str(".part");
+    local.with_file_name(name)
+}
+
+fn write_download_body<F>(
+    mut reader: Response,
+    part: &Path,
+    cancel: &AtomicBool,
+    total: u64,
+    progress: &mut F,
+) -> Result<(), DavError>
+where
+    F: FnMut(u64, u64),
+{
+    let mut file = std::fs::File::create(part)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut done = 0u64;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DavError::Cancelled);
+        }
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read])?;
+        done += read as u64;
+        progress(done, total);
+    }
+    file.flush()?;
+    Ok(())
 }
 
 /// A connected WebDAV collection. `Clone` is cheap enough (Arc inside reqwest)
@@ -122,30 +206,47 @@ impl DavClient {
     }
 
     /// Download a remote file, reporting `(done, total)` bytes.
-    pub fn download<F>(&self, remote: &str, local: &Path, mut progress: F) -> Result<(), DavError>
+    pub fn download<F>(&self, remote: &str, local: &Path, progress: F) -> Result<(), DavError>
     where
         F: FnMut(u64, u64),
     {
+        static NEVER_CANCEL: AtomicBool = AtomicBool::new(false);
+        self.download_cancellable(remote, local, &NEVER_CANCEL, progress)
+    }
+
+    /// Cancellable download that writes through a `.part` sibling and renames
+    /// it into place on success, so a cancelled transfer never leaves a
+    /// truncated file that could be mistaken for a completed one.
+    pub fn download_cancellable<F>(
+        &self,
+        remote: &str,
+        local: &Path,
+        cancel: &AtomicBool,
+        mut progress: F,
+    ) -> Result<(), DavError>
+    where
+        F: FnMut(u64, u64),
+    {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DavError::Cancelled);
+        }
         let url = self.url(remote)?;
         let response = self.auth(self.http.get(url)).send()?;
         check_status(&response, "GET")?;
 
         let total = response.content_length().unwrap_or(0);
-        let mut file = std::fs::File::create(local)?;
-        let mut reader = response;
-        let mut buffer = [0u8; 64 * 1024];
-        let mut done = 0u64;
-        loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
+        let part = part_path(local);
+        let result = write_download_body(response, &part, cancel, total, &mut progress);
+        match result {
+            Ok(()) => {
+                std::fs::rename(&part, local)?;
+                Ok(())
             }
-            file.write_all(&buffer[..read])?;
-            done += read as u64;
-            progress(done, total);
+            Err(err) => {
+                let _ = std::fs::remove_file(&part);
+                Err(err)
+            }
         }
-        file.flush()?;
-        Ok(())
     }
 
     /// Download a byte range into an arbitrary writer. Used by filesystem
@@ -201,22 +302,62 @@ impl DavClient {
 
     /// Upload a local file. Files above 10 MiB use the vendor's chunked
     /// protocol when the server type supports one; everything else uses a
-    /// single `PUT` (streamed above 32 MiB to keep memory use bounded).
-    pub fn upload<F>(&self, remote: &str, local: &Path, mut progress: F) -> Result<(), DavError>
-    where
-        F: FnMut(u64, u64),
-    {
+    /// single `PUT` streamed from disk with progress reporting.
+    pub fn upload(
+        &self,
+        remote: &str,
+        local: &Path,
+        progress: ProgressCallback,
+    ) -> Result<(), DavError> {
+        self.upload_inner(remote, local, None, progress)
+    }
+
+    /// Upload a single file with a cancellation flag shared with the UI thread.
+    /// Reqwest reads the streaming body on its own thread, so the reader holds
+    /// an `Arc<AtomicBool>` and reports cancellation as `DavError::Cancelled`.
+    pub fn upload_cancellable(
+        &self,
+        remote: &str,
+        local: &Path,
+        cancel: Arc<AtomicBool>,
+        progress: ProgressCallback,
+    ) -> Result<(), DavError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DavError::Cancelled);
+        }
+        self.upload_inner(remote, local, Some(cancel), progress)
+    }
+
+    fn upload_inner(
+        &self,
+        remote: &str,
+        local: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+        progress: ProgressCallback,
+    ) -> Result<(), DavError> {
         let metadata = std::fs::metadata(local)?;
         let total = metadata.len();
         if total > CHUNK_SIZE {
             match self.profile.vendor {
                 WebDavVendor::Nextcloud => {
                     if let Some(root) = self.nextcloud_chunks_root() {
-                        return self.upload_nextcloud(remote, local, total, &root, &mut progress);
+                        return self.upload_nextcloud(
+                            remote,
+                            local,
+                            &root,
+                            cancel.as_deref(),
+                            &mut |done, total| progress(done, total),
+                        );
                     }
                 }
                 WebDavVendor::Infinitescale => {
-                    return self.upload_tus(remote, local, total, &mut progress);
+                    return self.upload_tus(
+                        remote,
+                        local,
+                        total,
+                        cancel.as_deref(),
+                        &mut |done, total| progress(done, total),
+                    );
                 }
                 _ => {}
             }
@@ -233,15 +374,29 @@ impl DavClient {
         if let Some(mtime) = self.oc_mtime(&metadata) {
             request = request.header("X-OC-Mtime", mtime);
         }
-        let response = if total <= 32 * 1024 * 1024 {
-            let data = std::fs::read(local)?;
-            progress(0, total);
-            request.body(data).send()?
-        } else {
-            let file = std::fs::File::open(local)?;
-            progress(0, total);
-            request.body(file).send()?
+        let file = std::fs::File::open(local)?;
+        progress(0, total);
+        let reader = ProgressReader {
+            inner: file,
+            done: 0,
+            total,
+            last_report: Instant::now(),
+            progress: Arc::clone(&progress),
+            cancel: cancel.clone(),
         };
+        let response = request
+            .body(Body::sized(reader, total))
+            .send()
+            .map_err(|error| {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    DavError::Cancelled
+                } else {
+                    DavError::from(error)
+                }
+            })?;
         check_status(&response, "PUT")?;
         progress(total, total);
         Ok(())
@@ -255,6 +410,16 @@ impl DavClient {
             .auth(self.http.request(method(b"MKCOL")?, url))
             .send()?;
         check_status(&response, "MKCOL")
+    }
+
+    /// Create a collection if it does not exist yet. RFC 4918 returns 405 when
+    /// the target collection already exists, which is the desired state here.
+    pub fn ensure_collection(&self, path: &str) -> Result<(), DavError> {
+        match self.mkdir(path) {
+            Ok(()) => Ok(()),
+            Err(DavError::Http { status: 405, .. }) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// `DELETE` a file or an entire collection.
@@ -412,10 +577,13 @@ impl DavClient {
         &self,
         remote: &str,
         local: &Path,
-        total: u64,
         chunks_root: &Url,
+        cancel: Option<&AtomicBool>,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), DavError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(DavError::Cancelled);
+        }
         let metadata = std::fs::metadata(local)?;
         let upload_dir = nextcloud_upload_dir(remote);
         let dir_url = chunks_root.join(&format!("{upload_dir}/"))?;
@@ -432,7 +600,7 @@ impl DavClient {
         check_status(&mkcol, "MKCOL")?;
 
         let result =
-            self.upload_nextcloud_chunks(remote, local, total, chunks_root, &metadata, progress);
+            self.upload_nextcloud_chunks(remote, local, chunks_root, &metadata, cancel, progress);
 
         // Best-effort cleanup; the result of the upload takes precedence.
         let _ = self
@@ -445,16 +613,20 @@ impl DavClient {
         &self,
         remote: &str,
         local: &Path,
-        total: u64,
         chunks_root: &Url,
         metadata: &std::fs::Metadata,
+        cancel: Option<&AtomicBool>,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), DavError> {
+        let total = metadata.len();
         let upload_dir = nextcloud_upload_dir(remote);
         let mut file = std::fs::File::open(local)?;
         let mut offset = 0u64;
         progress(0, total);
         while offset < total {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(DavError::Cancelled);
+            }
             let size = (total - offset).min(CHUNK_SIZE) as usize;
             let mut buf = vec![0u8; size];
             file.seek(SeekFrom::Start(offset))?;
@@ -478,6 +650,9 @@ impl DavClient {
         let mut was_locked = false;
         let mut attempts = 0u32;
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(DavError::Cancelled);
+            }
             let mut request = self
                 .auth(self.http.request(method(b"MOVE")?, merge_url.clone()))
                 .header("Destination", destination.as_str());
@@ -512,8 +687,12 @@ impl DavClient {
         remote: &str,
         local: &Path,
         total: u64,
+        cancel: Option<&AtomicBool>,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), DavError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(DavError::Cancelled);
+        }
         let metadata = std::fs::metadata(local)?;
         let content_type = guess_content_type(local);
         let filename = Path::new(remote)
@@ -551,6 +730,9 @@ impl DavClient {
         let mut offset = 0u64;
         progress(0, total);
         while offset < total {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(DavError::Cancelled);
+            }
             let size = (total - offset).min(CHUNK_SIZE) as usize;
             let mut buf = vec![0u8; size];
             file.seek(SeekFrom::Start(offset))?;
@@ -689,6 +871,7 @@ fn guess_content_type(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn connect_builds_a_client_for_both_certificate_modes() {
@@ -763,7 +946,7 @@ mod tests {
             };
             let client = DavClient::connect(&profile).expect("client");
             client
-                .upload("/note.txt", &local, |_, _| {})
+                .upload("/note.txt", &local, Arc::new(|_, _| {}))
                 .expect("upload");
             let request = server.join().expect("server thread");
             let header = format!("x-oc-mtime: {expected}\r\n");
@@ -967,14 +1150,20 @@ mod tests {
             ..Default::default()
         };
         let client = DavClient::connect(&profile).expect("client");
-        let mut last_progress = (0, 0);
+        let last_progress = Arc::new(Mutex::new((0, 0)));
+        let captured = Arc::clone(&last_progress);
         client
-            .upload("/big.bin", &local, |done, total| {
-                last_progress = (done, total)
-            })
+            .upload(
+                "/big.bin",
+                &local,
+                Arc::new(move |done, total| *captured.lock().unwrap() = (done, total)),
+            )
             .expect("chunked upload");
         let log = server.join().expect("server thread");
-        assert_eq!(last_progress, (data.len() as u64, data.len() as u64));
+        assert_eq!(
+            *last_progress.lock().unwrap(),
+            (data.len() as u64, data.len() as u64)
+        );
 
         assert!(log[0].starts_with("DELETE /remote.php/dav/uploads/alice/rwdav-chunked-upload-"));
         assert!(log[1].starts_with("MKCOL /remote.php/dav/uploads/alice/rwdav-chunked-upload-"));
@@ -1040,14 +1229,20 @@ mod tests {
             ..Default::default()
         };
         let client = DavClient::connect(&profile).expect("client");
-        let mut last_progress = (0, 0);
+        let last_progress = Arc::new(Mutex::new((0, 0)));
+        let captured = Arc::clone(&last_progress);
         client
-            .upload("/big.bin", &local, |done, total| {
-                last_progress = (done, total)
-            })
+            .upload(
+                "/big.bin",
+                &local,
+                Arc::new(move |done, total| *captured.lock().unwrap() = (done, total)),
+            )
             .expect("tus upload");
         let log = server.join().expect("server thread");
-        assert_eq!(last_progress, (data.len() as u64, data.len() as u64));
+        assert_eq!(
+            *last_progress.lock().unwrap(),
+            (data.len() as u64, data.len() as u64)
+        );
 
         assert!(log[0].starts_with("POST /dav/ HTTP/1.1"));
         assert_eq!(
@@ -1080,6 +1275,134 @@ mod tests {
             header_value(&log[2], "Upload-Offset").as_deref(),
             Some("10485760")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_reports_progress_while_streaming() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("rwdav-put-progress-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let local = dir.join("payload.bin");
+        let data = vec![0x5Au8; 2 * 1024 * 1024];
+        std::fs::write(&local, &data).expect("write local file");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let mut raw = Vec::new();
+            let header_end = loop {
+                let n = stream.read(&mut buf).expect("read headers");
+                assert!(n > 0, "unexpected EOF before headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let len = header_value(&head, "Content-Length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            while raw.len() < header_end + len {
+                let n = stream.read(&mut buf).expect("read body");
+                assert!(n > 0, "unexpected EOF before body");
+                raw.extend_from_slice(&buf[..n]);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            stream
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("respond");
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/"),
+            ..ConnectionProfile::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&reports);
+        client
+            .upload(
+                "/payload.bin",
+                &local,
+                Arc::new(move |done, total| {
+                    captured.lock().unwrap().push((done, total));
+                }),
+            )
+            .expect("streamed upload");
+        server.join().expect("server thread");
+
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.first(), Some(&(0, data.len() as u64)));
+        assert_eq!(reports.last(), Some(&(data.len() as u64, data.len() as u64)));
+        assert!(
+            reports
+                .iter()
+                .any(|(done, total)| *done > 0 && done < total),
+            "expected intermediate progress, got {reports:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_cancels_while_streaming() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("rwdav-put-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let local = dir.join("payload.bin");
+        std::fs::write(&local, vec![0x5Au8; 4 * 1024 * 1024]).expect("write local file");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let mut raw = Vec::new();
+            loop {
+                let n = stream.read(&mut buf).expect("read headers");
+                assert!(n > 0, "unexpected EOF before headers");
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            // Keep the connection open long enough for the throttled progress
+            // callback to arm cancellation, then tolerate the client hangup.
+            for _ in 0..40 {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let profile = ConnectionProfile {
+            url: format!("http://127.0.0.1:{port}/"),
+            ..ConnectionProfile::default()
+        };
+        let client = DavClient::connect(&profile).expect("client");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let result = client.upload_cancellable(
+            "/payload.bin",
+            &local,
+            cancel,
+            Arc::new(move |done, total| {
+                if done > 0 && done < total {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            }),
+        );
+        assert!(matches!(result, Err(DavError::Cancelled)), "got {result:?}");
+        server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

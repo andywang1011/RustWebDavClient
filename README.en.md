@@ -154,6 +154,17 @@ Examples:
 .\target\release\RustWebDavClient.exe --uninstall-task
 ```
 
+## Known Limitations
+
+Folder downloads and uploads in file browsing mode have the following limitations:
+
+- At most 10 levels of subdirectories are allowed below the selected root folder; the task stops when an 11th level is encountered.
+- A single task processes at most 10,000 entries (files and folders combined); the task stops when that count is exceeded.
+- Folder transfers traverse and transfer at the same time. When a limit is reached, files downloaded or uploaded earlier are kept rather than rolled back.
+- Rerunning the same folder task skips files with the same name and size. The check compares file size only, not file content or modification time.
+- The status bar provides **Cancel download** and **Cancel upload** buttons. Downloads respond to cancellation inside the read loop and use a `.part` temporary file that is atomically renamed on completion; uploads respond to cancellation at entry and file boundaries.
+- When a limit is exceeded, the program suggests using a mounted drive; after mounting, the full directory tree can be accessed through the drive letter.
+
 ## Contributing
 
 Bug reports and improvement suggestions are welcome. Before submitting code, please follow this process:

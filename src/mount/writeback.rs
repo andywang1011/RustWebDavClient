@@ -710,7 +710,7 @@ impl WritebackManager {
         if let Some(gate) = &self.upload_gate {
             gate.wait_for_upload();
         }
-        match self.client.upload(path, spool, |_, _| {}) {
+        match self.client.upload(path, spool, Arc::new(|_, _| {})) {
             Ok(()) => {
                 let after = file_stamp(spool);
                 if !self.generation_is_current(spool_file, generation) {

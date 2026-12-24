@@ -533,7 +533,7 @@ impl FileSystemContext for DavFs {
                 // Direct mode: WinFsp may skip flush, so this is the last
                 // chance to send the bytes. The buffer always dies here —
                 // there is no queue to retry from, and the user is told so.
-                match self.client.upload(&path, spool, |_, _| {}) {
+                match self.client.upload(&path, spool, Arc::new(|_, _| {})) {
                     Ok(()) => self.invalidate(&path),
                     Err(error) => {
                         self.writebacks
@@ -578,7 +578,7 @@ impl FileSystemContext for DavFs {
                 // back to the application. The buffer stays until the handle
                 // closes, which lets a retry resend these exact bytes.
                 self.client
-                    .upload(&path, &spool, |_, _| {})
+                    .upload(&path, &spool, Arc::new(|_, _| {}))
                     .map_err(map_dav_error)?;
             }
             context.state.lock().unwrap().dirty = false;
