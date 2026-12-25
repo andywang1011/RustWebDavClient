@@ -67,12 +67,23 @@ pub enum Job {
     },
     /// Download and silently install WinFsp. Runs on the worker thread so the
     /// GUI stays responsive during the network transfer and MSI install.
-    InstallWinFsp,
+    /// The accelerator prefix is copied so the worker has no dependency on
+    /// the app's config state.
+    InstallWinFsp {
+        proxy: crate::config::ProxyPreset,
+        proxy_custom: String,
+    },
+    /// Install from a user-selected local MSI after verifying its digest.
+    InstallWinFspLocal {
+        path: std::path::PathBuf,
+    },
     /// One-shot GitHub release check. The UI submits this once on startup;
     /// failures are logged and never shown to the user. The local version is
     /// passed in so the worker needs no dependency on the app module.
     CheckUpdate {
         local_version: String,
+        proxy: crate::config::ProxyPreset,
+        proxy_custom: String,
     },
 }
 
@@ -583,15 +594,29 @@ fn execute(job: Job, events: &Sender<Event>, waker: &Waker) -> Option<Event> {
             }
             Some(Event::Mutated { result, message })
         }
-        Job::InstallWinFsp => {
-            let result = winfsp_install::install();
+        Job::InstallWinFsp {
+            proxy,
+            proxy_custom,
+        } => {
+            let result = winfsp_install::install(proxy, &proxy_custom);
             if let Err(error) = &result {
                 crate::diag::log_json("winfsp-install-error", None, error);
             }
             Some(Event::WinFspInstalled { result })
         }
-        Job::CheckUpdate { local_version } => {
-            let result = update::check::latest(&local_version);
+        Job::InstallWinFspLocal { path } => {
+            let result = winfsp_install::install_from_local(&path);
+            if let Err(error) = &result {
+                crate::diag::log_json("winfsp-install-error", None, error);
+            }
+            Some(Event::WinFspInstalled { result })
+        }
+        Job::CheckUpdate {
+            local_version,
+            proxy,
+            proxy_custom,
+        } => {
+            let result = update::check::latest(&local_version, proxy, &proxy_custom);
             Some(Event::UpdateChecked { result })
         }
     }
@@ -613,7 +638,14 @@ mod tests {
         };
 
         let mut worker = worker;
-        assert!(worker.submit(Job::InstallWinFsp).is_err());
+        assert!(
+            worker
+                .submit(Job::InstallWinFsp {
+                    proxy: crate::config::ProxyPreset::Direct,
+                    proxy_custom: String::new(),
+                })
+                .is_err()
+        );
     }
 
     #[test]

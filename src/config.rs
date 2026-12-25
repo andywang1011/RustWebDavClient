@@ -55,6 +55,63 @@ impl ThemeChoice {
     }
 }
 
+/// URL-prefix accelerator for GitHub release API and WinFsp MSI requests.
+///
+/// `Direct` is the default so an existing installation keeps its exact
+/// request URLs after upgrading. `GhfastTop` has no verified support for
+/// `api.github.com`, so its prefix is applied only to the MSI download.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyPreset {
+    #[default]
+    Direct,
+    GhProxyCom,
+    GhProxyOrg,
+    GhfastTop,
+    Custom,
+}
+
+impl ProxyPreset {
+    /// Whether this preset is known to be usable for `api.github.com` URLs.
+    pub fn supports_api(self) -> bool {
+        !matches!(self, Self::Direct | Self::GhfastTop)
+    }
+
+    /// The URL prefix to prepend to a full `https://github.com/...` or
+    /// `https://api.github.com/...` URL. `None` means direct connection.
+    pub fn prefix(self, custom: &str) -> Option<String> {
+        match self {
+            Self::Direct => None,
+            Self::GhProxyCom => Some("https://gh-proxy.com/".to_owned()),
+            Self::GhProxyOrg => Some("https://gh-proxy.org/".to_owned()),
+            Self::GhfastTop => Some("https://ghfast.top/".to_owned()),
+            Self::Custom => normalize_proxy_prefix(custom),
+        }
+    }
+
+    /// Apply the configured prefix to an original GitHub URL. Both the update
+    /// check and the WinFsp download go through this one rule, so the two
+    /// requests stay consistent.
+    pub fn proxied_url(self, custom: &str, original: &str, for_api: bool) -> String {
+        if for_api && !self.supports_api() {
+            return original.to_owned();
+        }
+        match self.prefix(custom) {
+            Some(prefix) => format!("{prefix}{original}"),
+            None => original.to_owned(),
+        }
+    }
+}
+
+/// Validate a user-supplied proxy prefix and make it end with exactly one slash.
+fn normalize_proxy_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    Some(format!("{}/", trimmed.trim_end_matches('/')))
+}
+
 /// Default for the startup update-check switch. A bool's derived default is
 /// `false`, but both a fresh install and an upgraded config should keep the
 /// update notice enabled, so this field needs an explicit `true` default.
@@ -107,9 +164,9 @@ pub struct Config {
     /// switch's state so startup never touches the system or creates tasks.
     #[serde(default)]
     pub autostart_enabled: bool,
-    /// The user explicitly declined the WinFsp installation prompt. Suppress
-    /// further prompts until they ask for it from the toolbar; mounting stays
-    /// disabled because the driver is still absent.
+    /// Legacy WinFsp prompt decline flag. Retained so older config files
+    /// deserialize without loss, but the startup prompt has been replaced by
+    /// the persistent banner, so the app no longer reads or writes it.
     #[serde(default)]
     pub winfsp_install_declined: bool,
     /// UI language tag chosen in the Language menu. Empty/absent means follow
@@ -132,6 +189,12 @@ pub struct Config {
     /// About dialog can still name the last check after a restart.
     #[serde(default)]
     pub update_last_check: Option<u64>,
+    /// URL-prefix accelerator shared by the update check and WinFsp download.
+    #[serde(default)]
+    pub accel_proxy: ProxyPreset,
+    /// Custom proxy URL prefix, used only when `accel_proxy` is `Custom`.
+    #[serde(default)]
+    pub accel_proxy_custom: String,
     /// Maximum idle time for an unreferenced spool buffer, in seconds.
     /// Zero disables the age rule.
     #[serde(default = "default_cache_max_age_secs")]
@@ -157,6 +220,8 @@ impl Default for Config {
             update_enabled: default_update_enabled(),
             update_skipped_tag: String::new(),
             update_last_check: None,
+            accel_proxy: ProxyPreset::Direct,
+            accel_proxy_custom: String::new(),
             cache_max_age_secs: default_cache_max_age_secs(),
             cache_max_size_mib: default_cache_max_size_mib(),
             cache_poll_interval_secs: default_cache_poll_interval_secs(),
@@ -451,8 +516,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CachePolicy, Config, FILE_NAME, ThemeChoice, assign_drive, config_path, decode_config,
-        encode_config, valid_letter,
+        CachePolicy, Config, FILE_NAME, ProxyPreset, ThemeChoice, assign_drive, config_path,
+        decode_config, encode_config, valid_letter,
     };
     use crate::webdav::{AuthKind, ConnectionProfile};
 
@@ -850,6 +915,64 @@ mod tests {
                 poll_interval: Duration::from_secs(60),
             }
         );
+    }
+
+    #[test]
+    fn accel_proxy_defaults_to_direct_for_legacy_configs() {
+        assert_eq!(Config::default().accel_proxy, ProxyPreset::Direct);
+        let legacy = r#"{"profiles":[],"last_profile":0}"#;
+        let config: Config = serde_json::from_str(legacy).expect("legacy config");
+        assert_eq!(config.accel_proxy, ProxyPreset::Direct);
+        assert!(config.accel_proxy_custom.is_empty());
+    }
+
+    #[test]
+    fn accel_proxy_round_trips() {
+        let config = Config {
+            accel_proxy: ProxyPreset::Custom,
+            accel_proxy_custom: "https://proxy.example.com/".into(),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&config).expect("serialize");
+        let restored: Config = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(restored.accel_proxy, ProxyPreset::Custom);
+        assert_eq!(restored.accel_proxy_custom, "https://proxy.example.com/");
+    }
+
+    #[test]
+    fn proxy_prefix_applies_to_both_api_and_release_urls() {
+        const API: &str = "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
+        const MSI: &str = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
+        assert_eq!(ProxyPreset::Direct.proxied_url("", API, true), API);
+        assert_eq!(ProxyPreset::Direct.proxied_url("", MSI, false), MSI);
+        assert_eq!(
+            ProxyPreset::GhProxyCom.proxied_url("", API, true),
+            format!("https://gh-proxy.com/{API}")
+        );
+        assert_eq!(
+            ProxyPreset::GhProxyOrg.proxied_url("", MSI, false),
+            format!("https://gh-proxy.org/{MSI}")
+        );
+        // GhfastTop has no verified API support, so only downloads use it.
+        assert_eq!(ProxyPreset::GhfastTop.proxied_url("", API, true), API);
+        assert_eq!(
+            ProxyPreset::GhfastTop.proxied_url("", MSI, false),
+            format!("https://ghfast.top/{MSI}")
+        );
+    }
+
+    #[test]
+    fn custom_proxy_prefix_requires_http_scheme_and_normalizes_slashes() {
+        const API: &str = "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
+        assert_eq!(
+            ProxyPreset::Custom.proxied_url("  https://proxy.example.com/base///  ", API, true),
+            format!("https://proxy.example.com/base/{API}")
+        );
+        assert_eq!(
+            ProxyPreset::Custom.proxied_url("proxy.example.com", API, true),
+            API
+        );
+        assert_eq!(ProxyPreset::Custom.proxied_url("", API, true), API);
     }
 
     #[test]

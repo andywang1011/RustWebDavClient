@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-use crate::config::{self, Config, ThemeChoice};
+use crate::config::{self, Config, ProxyPreset, ThemeChoice};
 use crate::message_window::MessageKind;
 use crate::mount::{
     self, CacheUsage,
@@ -25,7 +25,7 @@ use crate::mount::{
 };
 use crate::task;
 use crate::ui::theme::{BadgeTone, failed_border};
-use crate::ui::widgets::{badge, banner, cache_pill, kv};
+use crate::ui::widgets::{badge, banner, cache_pill, kv, solid_badge};
 use crate::webdav::{
     AuthKind, CacheMode, ConnectionProfile, DavClient, DavItem, ErrorCategory, WebDavVendor,
     format_chinese_datetime, join, mount_failure_text, parent,
@@ -620,9 +620,9 @@ pub struct ClientApp {
     // WinFsp runtime availability. Browsing still works without it, but every
     // mount path (button, switch, supervisor) is gated on this flag.
     winfsp_available: bool,
-    winfsp_prompt: bool,
-    winfsp_prompt_seen: bool,
     winfsp_installing: bool,
+    /// Set on the frame a local MSI was picked; cleared when submitted.
+    want_install_local: bool,
 
     // File dialogs are asynchronous; flags prevent duplicate submissions.
     want_upload: bool,
@@ -658,7 +658,6 @@ impl ClientApp {
                 ..Default::default()
             });
         let winfsp_available = crate::mount::winfsp_install::is_installed();
-        let winfsp_prompt = !winfsp_available && !config.winfsp_install_declined;
         let cache_age_choice = nearest_choice(&CACHE_AGE_CHOICES, config.cache_max_age_secs);
         let cache_size_choice = nearest_choice(&CACHE_SIZE_CHOICES, config.cache_max_size_mib);
         let cache_poll_choice =
@@ -721,9 +720,8 @@ impl ClientApp {
             pending_delete: None,
             pending_error: None,
             winfsp_available,
-            winfsp_prompt,
-            winfsp_prompt_seen: false,
             winfsp_installing: false,
+            want_install_local: false,
             want_upload: false,
             want_upload_folder: false,
             download_target: None,
@@ -1210,23 +1208,6 @@ impl ClientApp {
         }
     }
 
-    /// The user declined (or dismissed) the WinFsp prompt. Persist the choice
-    /// so we do not nag on every launch, but keep all mount paths disabled.
-    fn decline_winfsp(&mut self) {
-        self.winfsp_prompt = false;
-        self.winfsp_prompt_seen = false;
-        self.config.winfsp_install_declined = true;
-        match config::save(&self.config) {
-            Ok(()) => self.status = t!("status-winfsp-declined").to_string(),
-            Err(error) => {
-                let error = error.to_string();
-                Self::log_ui_error("winfsp-decline-save", &error);
-                self.status =
-                    t!("status-preferences-save-failed", error = &error).to_string()
-            }
-        }
-    }
-
     fn report_worker_submit_failure(&mut self) {
         self.busy = None;
         self.status = t!("status-ui-not-ready").to_string();
@@ -1259,6 +1240,8 @@ impl ClientApp {
             worker
                 .submit(Job::CheckUpdate {
                     local_version: APP_VERSION.to_owned(),
+                    proxy: self.config.accel_proxy,
+                    proxy_custom: self.config.accel_proxy_custom.clone(),
                 })
                 .is_ok()
         });
@@ -1333,15 +1316,27 @@ impl ClientApp {
     /// Start the guided install on the worker thread so the GUI stays alive
     /// while the MSI is downloaded and applied.
     fn start_winfsp_install(&mut self) {
-        self.winfsp_prompt = false;
-        self.winfsp_prompt_seen = false;
-        self.config.winfsp_install_declined = false;
-        let _ = config::save(&self.config);
         self.winfsp_installing = true;
         self.status = t!("status-winfsp-installing").to_string();
+        let job = Job::InstallWinFsp {
+            proxy: self.config.accel_proxy,
+            proxy_custom: self.config.accel_proxy_custom.clone(),
+        };
+        self.submit_winfsp_job(job);
+    }
+
+    /// Install from a user-selected MSI using the same digest verification and
+    /// silent install path as the downloaded package.
+    fn start_winfsp_install_local(&mut self, path: PathBuf) {
+        self.winfsp_installing = true;
+        self.status = t!("status-winfsp-installing").to_string();
+        self.submit_winfsp_job(Job::InstallWinFspLocal { path });
+    }
+
+    fn submit_winfsp_job(&mut self, job: Job) {
         match self.worker.as_mut() {
             Some(worker) => {
-                if worker.submit(Job::InstallWinFsp).is_err() {
+                if worker.submit(job).is_err() {
                     self.winfsp_installing = false;
                     self.report_worker_submit_failure();
                 }
@@ -2110,9 +2105,6 @@ impl ClientApp {
                             self.winfsp_available = crate::mount::winfsp_install::is_installed();
                             self.status = message;
                             if self.winfsp_available {
-                                self.config.winfsp_install_declined = false;
-                                let _ = config::save(&self.config);
-                                self.winfsp_prompt = false;
                                 self.ensure_supervisor();
                                 self.refresh_requested = true;
                             }
@@ -2459,11 +2451,10 @@ impl ClientApp {
                     ui,
                     IconName::Warning,
                     t!("banner-winfsp-missing"),
-                    t!("svc-install-winfsp"),
+                    t!("banner-winfsp-action"),
                 )
             {
-                self.winfsp_prompt = true;
-                self.winfsp_prompt_seen = false;
+                ui.open_dialog("about");
             }
 
             // Toolbar: the startup switch, an explicit status refresh, and the
@@ -3539,44 +3530,6 @@ impl ClientApp {
     }
 
     fn dialogs(&mut self, ui: &mut Ui<'_>) {
-        if self.winfsp_prompt {
-            ui.open_dialog("winfsp_setup");
-            let installing = self.winfsp_installing;
-            let shown = ui
-                .dialog("winfsp_setup")
-                .title(t!("dlg-winfsp-title"))
-                .children(|ui| {
-                    ui.text(t!("dlg-winfsp-body"));
-                    ui.text(t!("dlg-winfsp-body2")).muted();
-                    if installing {
-                        ui.text(t!("dlg-winfsp-installing")).muted();
-                    }
-                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button(t!("dlg-winfsp-later")).outline().clicked() {
-                            self.decline_winfsp();
-                            ui.close_dialog("winfsp_setup");
-                        }
-                        if ui
-                            .button(t!("dlg-winfsp-install"))
-                            .primary()
-                            .disabled(installing)
-                            .clicked()
-                        {
-                            self.start_winfsp_install();
-                            ui.close_dialog("winfsp_setup");
-                        }
-                    });
-                })
-                .is_some();
-            // A dismissal via Esc/scrim is also a choice: otherwise the dialog
-            // would reopen on every frame and trap the user.
-            if shown {
-                self.winfsp_prompt_seen = true;
-            } else if self.winfsp_prompt_seen {
-                self.decline_winfsp();
-            }
-        }
-
         if let Some((title, message)) = self.pending_error.clone() {
             ui.open_dialog("error");
             if ui
@@ -3628,11 +3581,46 @@ impl ClientApp {
             crate::update::UpdateStatus::Skipped { .. }
         );
         let mut auto_check = self.config.update_enabled;
+        let mut proxy = self.config.accel_proxy;
+        let mut proxy_custom = self.config.accel_proxy_custom.clone();
+        let winfsp_installed = self.winfsp_available;
+        let winfsp_installing = self.winfsp_installing;
+        let proxy_options = [
+            (ProxyPreset::Direct, t!("about-proxy-direct").to_string()),
+            (ProxyPreset::GhProxyCom, "gh-proxy.com".to_owned()),
+            (ProxyPreset::GhProxyOrg, "gh-proxy.org".to_owned()),
+            (ProxyPreset::GhfastTop, "ghfast.top".to_owned()),
+            (ProxyPreset::Custom, t!("about-proxy-custom").to_string()),
+        ];
         let mut want_check_now = false;
         let mut want_ignore: Option<String> = None;
         let mut want_unignore = false;
+        let mut want_winfsp_install = false;
+        let mut want_winfsp_page = false;
+        let mut want_winfsp_local = false;
 
-        ui.dialog("about").title("RustWebDavClient").children(|ui| {
+        ui.dialog("about").children(|ui| {
+            // The title and the close button share one row at the top right,
+            // replacing both the built-in modal header and the footer button.
+            ui.row().w_fill().items_center().children(|ui| {
+                ui.heading("RustWebDavClient").w_fill();
+                let close = t!("common-close").to_string();
+                if ui
+                    .button(&close)
+                    .icon(IconName::Close)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip(&close)
+                    .clicked()
+                {
+                    ui.close_dialog("about");
+                }
+            });
+
+            // Section 1: version and updates. Version, latest release, status
+            // and last check share lines so the dialog stays compact.
+            ui.text(t!("about-section-update")).font_semibold().text_sm();
             let accent = ui.theme().accent;
             if ui
                 .rich_text::<bool>(|t| {
@@ -3641,13 +3629,13 @@ impl ClientApp {
                     t.bold(t!("dlg-about-version", version = APP_VERSION))
                         .text_color(accent);
                     if let Some(latest) = &latest_line {
-                        t.text("\n");
+                        t.text("  ·  ");
                         t.bold(latest).text_color(accent);
                     }
                     t.text("\n");
                     t.text(&status_line);
                     if let Some(checked) = &checked_line {
-                        t.text("\n");
+                        t.text("  ·  ");
                         t.text(checked);
                     }
                     t.text("\n");
@@ -3659,29 +3647,91 @@ impl ClientApp {
                 open_releases_page();
             }
 
-            ui.switch(&mut auto_check, t!("about-auto-check"));
-
-            ui.row().w_fill().gap(8).children(|ui| {
-                if ui
-                    .button(t!("about-check-now"))
-                    .disabled(update_checking)
-                    .clicked()
-                {
-                    want_check_now = true;
-                }
-                if let Some(tag) = &ignore_tag
-                    && ui.button(t!("about-ignore-version")).clicked()
-                {
-                    want_ignore = Some(tag.clone());
-                }
-                if can_unignore && ui.button(t!("about-unignore-version")).clicked() {
-                    want_unignore = true;
-                }
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.switch(&mut auto_check, t!("about-auto-check"));
+                ui.row().gap(8).children(|ui| {
+                    if ui
+                        .button(t!("about-check-now"))
+                        .disabled(update_checking)
+                        .clicked()
+                    {
+                        want_check_now = true;
+                    }
+                    if let Some(tag) = &ignore_tag
+                        && ui.button(t!("about-ignore-version")).clicked()
+                    {
+                        want_ignore = Some(tag.clone());
+                    }
+                    if can_unignore && ui.button(t!("about-unignore-version")).clicked() {
+                        want_unignore = true;
+                    }
+                });
             });
 
-            ui.row().w_fill().justify_end().children(|ui| {
-                if ui.button(t!("common-got-it")).primary().clicked() {
-                    ui.close_dialog("about");
+            ui.separator();
+
+            // Section 2: URL-prefix accelerator shared by the update check and
+            // the WinFsp download. The selector takes a fixed, compact width.
+            ui.text(t!("about-section-proxy")).font_semibold().text_sm();
+            ui.select(&mut proxy, &proxy_options)
+                .w(240)
+                .tooltip(t!("about-proxy-tooltip"));
+            if proxy == ProxyPreset::Custom {
+                ui.text_input(&mut proxy_custom)
+                    .placeholder(t!("about-proxy-custom-placeholder"))
+                    .w(240);
+            }
+            ui.text(t!("about-proxy-hint")).muted().text_sm();
+
+            ui.separator();
+
+            // Section 3: WinFsp download and install. A solid status badge
+            // sits right next to the heading and the three actions use their
+            // natural width so the row stays short.
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.text(t!("about-section-winfsp")).font_semibold().text_sm();
+                if winfsp_installing {
+                    solid_badge(
+                        ui,
+                        BadgeTone::Info,
+                        IconName::Loader,
+                        t!("about-winfsp-installing-badge"),
+                    );
+                } else if winfsp_installed {
+                    solid_badge(
+                        ui,
+                        BadgeTone::Success,
+                        IconName::Check,
+                        t!("about-winfsp-installed"),
+                    );
+                } else {
+                    solid_badge(
+                        ui,
+                        BadgeTone::Danger,
+                        IconName::Error,
+                        t!("about-winfsp-missing"),
+                    );
+                }
+            });
+            ui.row().w_fill().gap(8).children(|ui| {
+                if ui
+                    .button(t!("about-winfsp-install"))
+                    .primary()
+                    .disabled(winfsp_installing || winfsp_installed)
+                    .clicked()
+                {
+                    want_winfsp_install = true;
+                }
+                if ui.button(t!("about-winfsp-official-page")).outline().clicked() {
+                    want_winfsp_page = true;
+                }
+                if ui
+                    .button(t!("about-winfsp-local"))
+                    .outline()
+                    .disabled(winfsp_installing || winfsp_installed)
+                    .clicked()
+                {
+                    want_winfsp_local = true;
                 }
             });
         });
@@ -3693,6 +3743,14 @@ impl ClientApp {
                 crate::diag::log_json("update-switch-error", None, &format!("UPDATE switch save failed: {error}"));
             }
         }
+        if proxy != self.config.accel_proxy || proxy_custom != self.config.accel_proxy_custom {
+            self.config.accel_proxy = proxy;
+            self.config.accel_proxy_custom = proxy_custom;
+            if let Err(error) = config::save(&self.config) {
+                Self::log_ui_error("proxy-save", &error.to_string());
+                self.status = t!("status-preferences-save-failed", error = &error.to_string()).to_string();
+            }
+        }
         if want_check_now {
             self.start_update_check();
         }
@@ -3701,6 +3759,15 @@ impl ClientApp {
         }
         if want_unignore {
             self.set_ignored_update("");
+        }
+        if want_winfsp_install {
+            self.start_winfsp_install();
+        }
+        if want_winfsp_page {
+            open_winfsp_page();
+        }
+        if want_winfsp_local {
+            self.want_install_local = true;
         }
 
         if let Some(id) = self.pending_delete_profile.clone() {
@@ -3869,6 +3936,17 @@ impl ClientApp {
         }
 
         // Asynchronous system file dialogs.
+        if self.want_install_local {
+            ui.show_file_dialog(
+                "winfsp-msi",
+                FileDialog::open_file().filter("MSI", &["msi"]),
+            );
+            self.want_install_local = false;
+        }
+        if let Some([path]) = ui.file_dialog_result("winfsp-msi") {
+            let path = path.clone();
+            self.start_winfsp_install_local(path);
+        }
         if self.want_upload {
             ui.show_file_dialog("upload", FileDialog::open_files());
             self.want_upload = false;
@@ -4051,12 +4129,18 @@ fn suggest_name(url: &str) -> String {
         .unwrap_or_else(|| t!("common-unnamed-connection").to_string())
 }
 
-/// Open the releases page in the default browser. A failure here is cosmetic
-/// (the About dialog still shows the URL as text), so it is deliberately
-/// ignored.
-fn open_releases_page() {
-    let operation: Vec<u16> = "open\0".encode_utf16().collect();
-    let url: Vec<u16> = RELEASES_URL.encode_utf16().collect();
+/// Encode `text` as a NUL-terminated UTF-16 string for Win32 wide APIs.
+fn wide_terminated(text: &str) -> Vec<u16> {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    wide
+}
+
+/// Open a URL in the default browser. A failure here is cosmetic, so it is
+/// deliberately ignored.
+fn open_url(url: &str) {
+    let operation = wide_terminated("open");
+    let url = wide_terminated(url);
     unsafe {
         let _ = ShellExecuteW(
             None,
@@ -4069,12 +4153,19 @@ fn open_releases_page() {
     }
 }
 
+fn open_releases_page() {
+    open_url(RELEASES_URL);
+}
+
+fn open_winfsp_page() {
+    open_url(crate::mount::winfsp_install::RELEASE_PAGE_URL);
+}
+
 /// Ask Explorer to show a folder. The caller only needs a best-effort open,
 /// so a failure here is cosmetic and ignored.
 fn explore_path(path: &str) {
-    let operation: Vec<u16> = "explore\0".encode_utf16().collect();
-    let mut wide: Vec<u16> = path.encode_utf16().collect();
-    wide.push(0);
+    let operation = wide_terminated("explore");
+    let wide = wide_terminated(path);
     unsafe {
         let _ = ShellExecuteW(
             None,
@@ -4495,7 +4586,6 @@ mod tests {
     fn winfsp_banner_is_painted_only_while_the_driver_is_missing() {
         const WARNING_TINT: u32 = 0x00FF_FBEB;
         let mut app = app_with_drives(&["Z:"]);
-        app.winfsp_prompt = false;
         app.winfsp_available = false;
         assert!(
             paints(&mut app, WARNING_TINT),
@@ -4514,7 +4604,6 @@ mod tests {
         // UI tests render the enabled state regardless of whether the test
         // machine happens to have the WinFsp driver installed.
         app.winfsp_available = true;
-        app.winfsp_prompt = false;
         let mut target = cpui::Offscreen::new(900.0, 600.0, 1.0).expect("offscreen target");
         // The same skin `main` hands to `Options::themes`, so a test frame is
         // laid out with the tokens the app ships with.
@@ -5103,5 +5192,13 @@ mod tests {
         expected.reverse();
         let desc = app.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
         assert_eq!(desc, expected, "descending order must be the full reverse");
+    }
+
+    #[test]
+    fn wide_terminated_urls_end_with_nul() {
+        let url = "https://github.com/winfsp/winfsp/releases/tag/v2.2";
+        let wide = super::wide_terminated(url);
+        assert_eq!(wide.last(), Some(&0), "Win32 PCWSTR must be NUL-terminated");
+        assert_eq!(&wide[..wide.len() - 1], &url.encode_utf16().collect::<Vec<_>>()[..]);
     }
 }

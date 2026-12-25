@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use crate::config::ProxyPreset;
+
 use super::release::ReleaseInfo;
 
 /// GitHub's endpoint for the most recent non-draft, non-prerelease release.
@@ -16,16 +18,23 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Fetch the latest release.
 ///
 /// `local_version` is used only as the HTTP User-Agent; the comparison against
-/// the local version happens in the UI after this function returns.
-pub fn latest(local_version: &str) -> Result<ReleaseInfo, String> {
+/// the local version happens in the UI after this function returns. The chosen
+/// proxy prefix is applied through the shared `ProxyPreset` rule, so both the
+/// update check and the WinFsp download use the same configuration.
+pub fn latest(
+    local_version: &str,
+    proxy: ProxyPreset,
+    proxy_custom: &str,
+) -> Result<ReleaseInfo, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .user_agent(format!("RustWebDavClient/{local_version}"))
         .build()
         .map_err(|error| format!("create update client: {error}"))?;
 
+    let url = proxy.proxied_url(proxy_custom, LATEST_URL, true);
     let response = client
-        .get(LATEST_URL)
+        .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .map_err(|error| format!("request latest release: {error}"))?;

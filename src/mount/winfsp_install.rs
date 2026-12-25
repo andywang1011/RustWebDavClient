@@ -20,6 +20,12 @@ use std::os::windows::process::CommandExt;
 use cpui::t;
 use sha2::{Digest, Sha256};
 
+use crate::config::ProxyPreset;
+
+/// Official stable WinFsp 2026 (v2.2) release page, opened in the browser when
+/// the user wants to download the installer manually.
+pub const RELEASE_PAGE_URL: &str = "https://github.com/winfsp/winfsp/releases/tag/v2.2";
+
 /// Official stable WinFsp 2026 (v2.2) MSI.
 /// Source: https://github.com/winfsp/winfsp/releases/tag/v2.2 (verified 2026-12-06).
 pub const MSI_URL: &str =
@@ -82,14 +88,26 @@ fn verify_digest(bytes: &[u8], expected: &str) -> Result<(), String> {
     }
 }
 
+/// Verify the pinned digest and cache the bytes beside the executable.
+fn save_verified(bytes: &[u8]) -> Result<PathBuf, String> {
+    verify_digest(bytes, MSI_SHA256)?;
+    let path = installer_path();
+    std::fs::write(&path, bytes)
+        .map_err(|error| t!("err-save-package", error = error.to_string()).to_string())?;
+    Ok(path)
+}
+
 /// Download the pinned MSI into the exe directory after verifying its hash.
-pub fn download_installer() -> Result<PathBuf, String> {
+/// The configured accelerator prefix is applied to the original GitHub URL;
+/// the fixed SHA-256 still rejects any altered response.
+pub fn download_installer(proxy: ProxyPreset, proxy_custom: &str) -> Result<PathBuf, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|error| t!("err-create-client", error = error.to_string()).to_string())?;
+    let url = proxy.proxied_url(proxy_custom, MSI_URL, false);
     let response = client
-        .get(MSI_URL)
+        .get(&url)
         .send()
         .map_err(|error| t!("err-download-winfsp", error = error.to_string()).to_string())?;
     let status = response.status();
@@ -99,12 +117,7 @@ pub fn download_installer() -> Result<PathBuf, String> {
     let bytes = response
         .bytes()
         .map_err(|error| t!("err-read-package", error = error.to_string()).to_string())?;
-    verify_digest(&bytes, MSI_SHA256)?;
-
-    let path = installer_path();
-    std::fs::write(&path, &bytes)
-        .map_err(|error| t!("err-save-package", error = error.to_string()).to_string())?;
-    Ok(path)
+    save_verified(&bytes)
 }
 
 /// msiexec arguments for a fully unattended install. `REBOOT=ReallySuppress`
@@ -149,19 +162,34 @@ fn install_elevated(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Download (if needed) and silently install WinFsp. A cached MSI is reused
-/// so a failed install can be retried without downloading again.
-pub fn install() -> Result<String, String> {
-    let path = installer_path();
-    if !path.is_file() {
-        download_installer()?;
-    }
-    install_elevated(&path)?;
+/// Execute the cached installer silently and report the outcome.
+fn finish_install() -> Result<String, String> {
+    install_elevated(&installer_path())?;
     if is_installed() {
         Ok(cpui::t!("winfsp-install-done").to_string())
     } else {
         Ok(cpui::t!("winfsp-install-reboot").to_string())
     }
+}
+
+/// Download (if needed) and silently install WinFsp. A cached MSI is reused
+/// so a failed install can be retried without downloading again.
+pub fn install(proxy: ProxyPreset, proxy_custom: &str) -> Result<String, String> {
+    let path = installer_path();
+    if !path.is_file() {
+        download_installer(proxy, proxy_custom)?;
+    }
+    finish_install()
+}
+
+/// Verify a user-selected local MSI against the pinned digest, cache it, and
+/// run the same silent install flow. This is the offline fallback when every
+/// proxy is unreachable.
+pub fn install_from_local(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| t!("err-read-package", error = error.to_string()).to_string())?;
+    save_verified(&bytes)?;
+    finish_install()
 }
 
 #[cfg(test)]

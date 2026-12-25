@@ -6,9 +6,9 @@
 //! * secondary text is `#475569`, not Slate's own `#64748B`, because the
 //!   latter reaches only 4.34:1 on the hover fill (`#F1F5F9`) and WCAG AA
 //!   wants 4.5:1 for body text;
-//! * status badges use a tinted background with dark text instead of a solid
-//!   fill with white text, because white on `#15803D` (3.30:1) and white on
-//!   `#B45309` (3.19:1) fail the same rule.
+//! * service-card status badges use a tinted background with dark text, while
+//!   the solid green/red WinFsp prerequisite badge uses darker fills that keep
+//!   white text above the 4.5:1 AA threshold (see `solid_badge_colors`).
 //!
 //! `tests` below re-computes the contrast of every pair the interface paints.
 
@@ -147,6 +147,25 @@ pub fn badge_colors(tone: BadgeTone, theme: &Theme) -> (Color, Color) {
     }
 }
 
+/// Solid background and white text for badges that must be unmistakable at a
+/// glance, such as the WinFsp installed / not-installed state in About.
+///
+/// Unlike `badge_colors`, the fill is opaque. Each color is chosen so white
+/// text reaches WCAG AA (>= 4.5:1) and the pill itself stays distinguishable
+/// from the dialog surface (>= 3:1) in both skins. Dark mode uses a brighter
+/// red because the light-skin `#B91C1C` would sink into the dark surface.
+pub fn solid_badge_colors(tone: BadgeTone, theme: &Theme) -> (Color, Color) {
+    let hex = Color::hex;
+    let white = hex(0xFFFFFF);
+    let dark = theme.is_dark();
+    match tone {
+        BadgeTone::Neutral => (if dark { hex(0x64748B) } else { hex(0x475569) }, white),
+        BadgeTone::Info => (if dark { hex(0x2563EB) } else { hex(0x1D4ED8) }, white),
+        BadgeTone::Success => (hex(0x15803D), white),
+        BadgeTone::Danger => (if dark { hex(0xDC2626) } else { hex(0xB91C1C) }, white),
+    }
+}
+
 /// Background and text color for the one window-level message strip.
 ///
 /// The strip reports a missing local prerequisite, so it uses the warning
@@ -176,7 +195,9 @@ pub fn failed_border(theme: &Theme) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{BadgeTone, badge_colors, banner_colors, dark, failed_border, light};
+    use super::{
+        BadgeTone, badge_colors, banner_colors, dark, failed_border, light, solid_badge_colors,
+    };
     use cpui::{Color, Theme};
 
     /// WCAG 2.1 relative luminance.
@@ -252,6 +273,29 @@ mod tests {
                 assert!(
                     ratio >= 4.5,
                     "{label}: {ratio:.2}:1, below the 4.5:1 AA threshold"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solid_badges_keep_white_text_and_skin_separation() {
+        for theme in [light(), dark()] {
+            for tone in [
+                BadgeTone::Neutral,
+                BadgeTone::Info,
+                BadgeTone::Success,
+                BadgeTone::Danger,
+            ] {
+                let (background, text) = solid_badge_colors(tone, &theme);
+                assert_eq!(text, Color::hex(0xFFFFFF), "solid badges use white text");
+                assert!(
+                    contrast(text, background) >= 4.5,
+                    "{tone:?} white text on {background:?} falls below AA"
+                );
+                assert!(
+                    contrast(background, theme.surface) >= 3.0,
+                    "{tone:?} solid badge blends into the dialog surface"
                 );
             }
         }

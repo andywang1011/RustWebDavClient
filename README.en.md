@@ -131,7 +131,17 @@ The configuration file `connections.json` sits beside the executable, which supp
 
 ### WinFsp Requirements
 
-Mounting a network drive requires the WinFsp driver to be installed on the system. The program checks for it at startup. When WinFsp is missing, the first launch shows a guidance dialog that can download the official MSI beside the executable and install it silently. If the user chooses to postpone installation, mounting and Auto Mount are disabled, but file browsing remains available, and the toolbar keeps the **Install WinFsp** entry.
+Mounting a network drive requires the WinFsp driver to be installed on the system. At startup, the program checks for `bin\winfsp-x64.dll` under `Program Files (x86)\WinFsp` or `Program Files\WinFsp`. The `winfsp-x64.dll` released from embedded resources into the executable directory does not count as a system installation.
+
+When WinFsp is missing, the service page shows a banner reading "WinFsp not found. Mounting and auto-mount are unavailable". Clicking **Open settings** opens the **About** dialog; the program no longer shows a first-launch guidance dialog. Mounting and Auto Mount stay disabled, while file browsing continues to work.
+
+The **WinFsp download and install** section of the About dialog shows a badge for the **Installed**, **Not installed**, or **Installing** state and offers three actions:
+
+- **Download & install**: downloads the pinned `winfsp-2.2.26323.msi` (WinFsp 2.2, official release page `https://github.com/winfsp/winfsp/releases/tag/v2.2`) beside the executable, verifies its fixed SHA-256 checksum, and runs an elevated silent `msiexec` install. A cached installer with the same name is reused directly. Exit code `0` or `3010` (reboot required) counts as success.
+- **Official page**: opens the official release page in the browser for a manual download.
+- **Local installer**: selects a local MSI file, verifies it against the same fixed SHA-256 checksum, and runs the same silent install flow. This offline action is useful when network downloads are blocked.
+
+The **Accelerator proxy** section of the same dialog provides a URL prefix proxy shared by the built-in update check and the WinFsp MSI download. The options are Direct, `gh-proxy.com`, `gh-proxy.org`, `ghfast.top`, and a custom prefix. A custom prefix must start with `http://` or `https://`; invalid input falls back to Direct. `ghfast.top` applies only to the WinFsp download, so the update check stays direct under that option. Regardless of the selected proxy, a downloaded MSI is installed only after its fixed SHA-256 checksum matches.
 
 ### Command Line
 

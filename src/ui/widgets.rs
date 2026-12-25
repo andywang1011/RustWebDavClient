@@ -6,7 +6,7 @@
 
 use cpui::{IconName, Response, Style, Ui};
 
-use super::theme::{BADGE_HEIGHT, BadgeTone, badge_colors, banner_colors};
+use super::theme::{BADGE_HEIGHT, BadgeTone, badge_colors, banner_colors, solid_badge_colors};
 
 /// A status badge: 24 px high, 8 px horizontal padding, 4 px radius, a tinted
 /// background with dark text, and an icon beside the label.
@@ -38,6 +38,35 @@ pub fn badge(
     if let Some(hint) = hint {
         ui.tooltip(&response, hint);
     }
+    response
+}
+
+/// A solid-fill badge with white text, sharing the status badge's shape.
+///
+/// Used where the state must read at a glance (such as WinFsp installed vs
+/// missing in About); `theme::solid_badge_colors` keeps the pair AA-compliant
+/// in both skins.
+pub fn solid_badge(
+    ui: &mut Ui<'_>,
+    tone: BadgeTone,
+    icon: IconName,
+    label: impl std::fmt::Display,
+) -> Response {
+    let (background, text) = solid_badge_colors(tone, &ui.theme());
+    let ((), response) = ui
+        .container(
+            Style::row()
+                .h(BADGE_HEIGHT)
+                .px(8)
+                .gap(4)
+                .items_center()
+                .bg(background)
+                .rounded(4),
+        )
+        .children_with_response(|ui| {
+            ui.icon(icon).size(12).text_color(text);
+            ui.text(label).text_sm().font_medium().text_color(text);
+        });
     response
 }
 
