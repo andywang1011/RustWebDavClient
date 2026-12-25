@@ -31,16 +31,24 @@ use crate::webdav::{DavClient, DavError, DavItem, parent};
 /// instead of remounting the drive.
 pub const DIRECTORY_TTL: Duration = Duration::from_secs(20);
 
+/// Upper bound on cached directory listings.
+///
+/// Browsing a large tree can visit hundreds of directories; without a cap the
+/// table would grow for the whole lifetime of the mount even if every entry
+/// expires on read. Evicting the oldest listing keeps cache memory bounded.
+pub const MAX_CACHE_ENTRIES: usize = 256;
+
 struct CachedListing {
     items: Vec<DavItem>,
     fetched: Instant,
 }
 
-/// Directory listings with a short lifetime.
+/// Directory listings with a short lifetime and a bounded size.
 ///
 /// Only listings are cached; file contents always come from a ranged GET. An
-/// entry older than the TTL is dropped on read, so a listing can never outlive
-/// the window: the next caller pays one PROPFIND and sees the current state.
+/// entry older than the TTL is removed on read, on write, and by the retry
+/// tick, so a listing can never outlive the window and stale entries never
+/// accumulate: the next caller pays one PROPFIND and sees the current state.
 /// Cloning is cheap; every clone shares one table.
 #[derive(Clone)]
 pub struct ItemCache {
@@ -50,6 +58,7 @@ pub struct ItemCache {
 struct CacheInner {
     entries: RwLock<HashMap<String, CachedListing>>,
     ttl: Duration,
+    max_entries: usize,
 }
 
 impl ItemCache {
@@ -63,26 +72,69 @@ impl ItemCache {
             inner: Arc::new(CacheInner {
                 entries: RwLock::new(HashMap::new()),
                 ttl,
+                max_entries: MAX_CACHE_ENTRIES,
             }),
         }
     }
 
     /// The listing for `path` if it is still fresh; `None` otherwise.
+    /// An expired entry is removed so its memory is released immediately.
     pub fn get(&self, path: &str) -> Option<Vec<DavItem>> {
-        let entries = self.inner.entries.read().unwrap();
-        let entry = entries.get(path)?;
-        (entry.fetched.elapsed() < self.inner.ttl).then(|| entry.items.clone())
+        {
+            let entries = self.inner.entries.read().unwrap();
+            let entry = entries.get(path)?;
+            if entry.fetched.elapsed() < self.inner.ttl {
+                return Some(entry.items.clone());
+            }
+        }
+        // Fast path missed on an expired entry; upgrade to a write lock and
+        // re-check in case another thread refreshed it in the meantime.
+        let mut entries = self.inner.entries.write().unwrap();
+        if entries
+            .get(path)
+            .is_some_and(|entry| entry.fetched.elapsed() >= self.inner.ttl)
+        {
+            entries.remove(path);
+        }
+        None
     }
 
     /// Store or replace the listing for `path`, restarting its lifetime.
+    /// Expired entries are purged first, and the table is capped by evicting
+    /// the oldest listing so it cannot grow without bound.
     pub fn put(&self, path: &str, items: Vec<DavItem>) {
-        self.inner.entries.write().unwrap().insert(
+        let mut entries = self.inner.entries.write().unwrap();
+        let now = Instant::now();
+        let ttl = self.inner.ttl;
+        entries.retain(|_, entry| now.duration_since(entry.fetched) < ttl);
+        if !entries.contains_key(path) {
+            while entries.len() >= self.inner.max_entries {
+                let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(
             path.to_owned(),
             CachedListing {
                 items,
-                fetched: Instant::now(),
+                fetched: now,
             },
         );
+    }
+
+    /// Drop listings that outlived the TTL even when nobody reads them again.
+    /// Returns how many entries were released.
+    pub fn purge_expired(&self) -> usize {
+        let mut entries = self.inner.entries.write().unwrap();
+        let before = entries.len();
+        entries.retain(|_, entry| entry.fetched.elapsed() < self.inner.ttl);
+        before - entries.len()
     }
 
     /// Drop `path`, its parent and the root after a local change.
@@ -787,6 +839,16 @@ impl WritebackManager {
 
     fn retry_tick(&self) {
         self.apply_refresh();
+        let purged = self.cache.purge_expired();
+        if purged > 0 {
+            diag::log_line(
+                &serde_json::json!({
+                    "event": "dir_cache_purge",
+                    "dropped": purged,
+                })
+                .to_string(),
+            );
+        }
         let now = unix_now();
         let due: Vec<PendingWrite> = self
             .pending
@@ -1097,6 +1159,16 @@ mod tests {
         }]
     }
 
+    fn limited_cache(ttl: Duration, max_entries: usize) -> ItemCache {
+        ItemCache {
+            inner: Arc::new(CacheInner {
+                entries: RwLock::new(HashMap::new()),
+                ttl,
+                max_entries: max_entries.max(1),
+            }),
+        }
+    }
+
     #[test]
     fn a_listing_is_served_only_while_fresh() {
         let cache = ItemCache::new();
@@ -1111,6 +1183,82 @@ mod tests {
         expired.put("/docs", listing("a.txt"));
         assert!(expired.get("/docs").is_none());
         assert!(cache.get("/missing").is_none());
+    }
+
+    #[test]
+    fn an_expired_entry_is_removed_on_read() {
+        let cache = ItemCache::with_ttl(Duration::ZERO);
+        cache.put("/docs", listing("a.txt"));
+        assert_eq!(cache.inner.entries.read().unwrap().len(), 1);
+
+        assert!(cache.get("/docs").is_none());
+        assert!(
+            cache.inner.entries.read().unwrap().is_empty(),
+            "expired listing must be released, not left in the table"
+        );
+    }
+
+    #[test]
+    fn put_caps_the_table_and_evicts_the_oldest_listing() {
+        let cache = limited_cache(Duration::from_secs(60), 2);
+        cache.put("/a", listing("a"));
+        cache.put("/b", listing("b"));
+        cache.put("/c", listing("c"));
+
+        assert_eq!(cache.inner.entries.read().unwrap().len(), 2);
+        assert!(cache.get("/a").is_none(), "oldest listing is evicted");
+        assert!(cache.get("/b").is_some());
+        assert!(cache.get("/c").is_some());
+
+        cache.put("/b", listing("b2"));
+        assert_eq!(cache.inner.entries.read().unwrap().len(), 2);
+        assert_eq!(cache.get("/b").unwrap()[0].name, "b2");
+    }
+
+    #[test]
+    fn purge_expired_releases_stale_listings_without_touching_fresh_ones() {
+        let cache = ItemCache::with_ttl(Duration::from_millis(80));
+        cache.put("/old", listing("old"));
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let mut entries = cache.inner.entries.write().unwrap();
+            entries.insert(
+                "/fresh".into(),
+                CachedListing {
+                    items: listing("fresh"),
+                    fetched: Instant::now(),
+                },
+            );
+        }
+
+        assert_eq!(cache.purge_expired(), 1);
+        assert!(cache.get("/old").is_none());
+        assert!(cache.get("/fresh").is_some());
+        assert_eq!(cache.purge_expired(), 0);
+    }
+
+    #[test]
+    fn retry_tick_purges_expired_listings_without_a_read() {
+        let dir = temp_dir("cache-purge");
+        let cache = ItemCache::with_ttl(Duration::from_millis(50));
+        let profile = ConnectionProfile {
+            url: "http://127.0.0.1:1/".into(),
+            ..Default::default()
+        };
+        let client = Arc::new(DavClient::connect(&profile).expect("client"));
+        let manager = WritebackManager::new(client, dir.clone(), cache.clone()).expect("manager");
+
+        cache.put("/docs", listing("a.txt"));
+        std::thread::sleep(Duration::from_millis(70));
+        manager.retry_tick();
+
+        assert!(
+            cache.inner.entries.read().unwrap().is_empty(),
+            "background tick must release expired listings"
+        );
+        cache.put("/docs", listing("b.txt"));
+        assert!(cache.get("/docs").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
