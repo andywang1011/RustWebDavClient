@@ -73,8 +73,8 @@ struct PendingDir {
 pub fn safe_segment(name: &str) -> String {
     const RESERVED: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
     const DEVICES: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
     let mut out = String::with_capacity(name.len());
@@ -219,11 +219,8 @@ where
                     done: 0,
                     total: item.size.unwrap_or(0),
                 });
-                let result = client.download_cancellable(
-                    &item.path,
-                    &child_local,
-                    cancel,
-                    |done, total| {
+                let result =
+                    client.download_cancellable(&item.path, &child_local, cancel, |done, total| {
                         on_progress(TreeProgress {
                             files: stats.files,
                             dirs: stats.dirs,
@@ -231,8 +228,7 @@ where
                             done,
                             total,
                         });
-                    },
-                );
+                    });
                 match result {
                     Ok(()) => stats.files += 1,
                     Err(DavError::Cancelled) => return Err(TreeError::Cancelled),

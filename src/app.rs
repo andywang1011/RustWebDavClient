@@ -1229,7 +1229,11 @@ impl ClientApp {
             .unwrap_or(0);
         self.config.update_last_check = Some(now);
         if let Err(error) = config::save(&self.config) {
-            crate::diag::log_json("update-timestamp-error", None, &format!("UPDATE timestamp save failed: {error}"));
+            crate::diag::log_json(
+                "update-timestamp-error",
+                None,
+                &format!("UPDATE timestamp save failed: {error}"),
+            );
         }
     }
 
@@ -1263,7 +1267,11 @@ impl ClientApp {
         if let Some(notifications) = &self.notifications
             && let Err(error) = notifications.send("update-available", notification)
         {
-            crate::diag::log_json("update-notify-error", None, &format!("UPDATE notification failed: {error}"));
+            crate::diag::log_json(
+                "update-notify-error",
+                None,
+                &format!("UPDATE notification failed: {error}"),
+            );
         }
     }
 
@@ -1273,7 +1281,11 @@ impl ClientApp {
     fn set_ignored_update(&mut self, tag: &str) {
         self.config.update_skipped_tag = tag.to_owned();
         if let Err(error) = config::save(&self.config) {
-            crate::diag::log_json("update-ignore-error", None, &format!("UPDATE ignore save failed: {error}"));
+            crate::diag::log_json(
+                "update-ignore-error",
+                None,
+                &format!("UPDATE ignore save failed: {error}"),
+            );
         }
         // Reflect the choice immediately without waiting for another check.
         let checked_at = Instant::now();
@@ -2082,7 +2094,11 @@ impl ClientApp {
                                 };
                             }
                             Err(error) => {
-                                crate::diag::log_json("update-version-error", None, &format!("UPDATE invalid version: {error}"));
+                                crate::diag::log_json(
+                                    "update-version-error",
+                                    None,
+                                    &format!("UPDATE invalid version: {error}"),
+                                );
                                 self.update_status = crate::update::UpdateStatus::Failed {
                                     checked_at: Instant::now(),
                                 };
@@ -2091,7 +2107,11 @@ impl ClientApp {
                         Err(error) => {
                             // Network failures, rate limits and HTTP errors are
                             // silent by design: only the log records them.
-                            crate::diag::log_json("update-check-error", None, &format!("UPDATE check failed: {error}"));
+                            crate::diag::log_json(
+                                "update-check-error",
+                                None,
+                                &format!("UPDATE check failed: {error}"),
+                            );
                             self.update_status = crate::update::UpdateStatus::Failed {
                                 checked_at: Instant::now(),
                             };
@@ -2197,8 +2217,7 @@ impl ClientApp {
                 } => {
                     if id == self.download_progress_id {
                         self.download_tree_counts = Some((files, dirs));
-                        self.busy =
-                            Some(t!("status-downloading", name = &current).to_string());
+                        self.busy = Some(t!("status-downloading", name = &current).to_string());
                         self.progress = Some((done, total));
                     }
                 }
@@ -2384,8 +2403,7 @@ impl ClientApp {
         if let Err(error) = config::save(&self.config) {
             let error = error.to_string();
             Self::log_ui_error("theme-save", &error);
-            self.status =
-                t!("status-preferences-save-failed", error = &error).to_string();
+            self.status = t!("status-preferences-save-failed", error = &error).to_string();
         }
     }
 
@@ -3491,9 +3509,7 @@ impl ClientApp {
                 {
                     self.cancel_download();
                 }
-                if self.upload_cancel.is_some()
-                    && ui.button(t!("action-cancel-upload")).clicked()
-                {
+                if self.upload_cancel.is_some() && ui.button(t!("action-cancel-upload")).clicked() {
                     self.cancel_upload();
                 }
                 if let Some((files, dirs)) = self.download_tree_counts {
@@ -3620,7 +3636,9 @@ impl ClientApp {
 
             // Section 1: version and updates. Version, latest release, status
             // and last check share lines so the dialog stays compact.
-            ui.text(t!("about-section-update")).font_semibold().text_sm();
+            ui.text(t!("about-section-update"))
+                .font_semibold()
+                .text_sm();
             let accent = ui.theme().accent;
             if ui
                 .rich_text::<bool>(|t| {
@@ -3689,7 +3707,9 @@ impl ClientApp {
             // sits right next to the heading and the three actions use their
             // natural width so the row stays short.
             ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text(t!("about-section-winfsp")).font_semibold().text_sm();
+                ui.text(t!("about-section-winfsp"))
+                    .font_semibold()
+                    .text_sm();
                 if winfsp_installing {
                     solid_badge(
                         ui,
@@ -3722,7 +3742,11 @@ impl ClientApp {
                 {
                     want_winfsp_install = true;
                 }
-                if ui.button(t!("about-winfsp-official-page")).outline().clicked() {
+                if ui
+                    .button(t!("about-winfsp-official-page"))
+                    .outline()
+                    .clicked()
+                {
                     want_winfsp_page = true;
                 }
                 if ui
@@ -3740,7 +3764,11 @@ impl ClientApp {
         if auto_check != self.config.update_enabled {
             self.config.update_enabled = auto_check;
             if let Err(error) = config::save(&self.config) {
-                crate::diag::log_json("update-switch-error", None, &format!("UPDATE switch save failed: {error}"));
+                crate::diag::log_json(
+                    "update-switch-error",
+                    None,
+                    &format!("UPDATE switch save failed: {error}"),
+                );
             }
         }
         if proxy != self.config.accel_proxy || proxy_custom != self.config.accel_proxy_custom {
@@ -3748,7 +3776,8 @@ impl ClientApp {
             self.config.accel_proxy_custom = proxy_custom;
             if let Err(error) = config::save(&self.config) {
                 Self::log_ui_error("proxy-save", &error.to_string());
-                self.status = t!("status-preferences-save-failed", error = &error.to_string()).to_string();
+                self.status =
+                    t!("status-preferences-save-failed", error = &error.to_string()).to_string();
             }
         }
         if want_check_now {
@@ -4024,7 +4053,11 @@ impl App for ClientApp {
             match Notifications::new("RustWebDavClient", ui.waker()) {
                 Ok(notifications) => self.notifications = Some(notifications),
                 Err(error) => {
-                    crate::diag::log_json("notify-init-error", None, &format!("UPDATE notifications unavailable: {error}"));
+                    crate::diag::log_json(
+                        "notify-init-error",
+                        None,
+                        &format!("UPDATE notifications unavailable: {error}"),
+                    );
                 }
             }
             self.poll_mounts();
@@ -4254,10 +4287,7 @@ mod tests {
 
         let nested = upload_remote_target("/docs", "WorkBuddy", true);
         assert_eq!(nested, "/docs");
-        assert_eq!(
-            crate::webdav::join(&nested, "WorkBuddy"),
-            "/docs/WorkBuddy"
-        );
+        assert_eq!(crate::webdav::join(&nested, "WorkBuddy"), "/docs/WorkBuddy");
 
         let file = upload_remote_target("/docs", "a.txt", false);
         assert_eq!(file, "/docs/a.txt");
@@ -4631,12 +4661,16 @@ mod tests {
             app.busy = Some(format!("正在下载 {name}"));
             app.progress = Some((512 * 1024, 1024 * 1024));
             app.download_tree_counts = Some((3, 2));
-            app.download_cancel =
-                Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            app.download_cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )));
             frame_pixels(app)
         };
         let short = capture(&mut app, "a.txt");
-        let long = capture(&mut app, "a_very_long_file_name_that_would_move_controls.txt");
+        let long = capture(
+            &mut app,
+            "a_very_long_file_name_that_would_move_controls.txt",
+        );
 
         const WIDTH: usize = 900;
         const STATUS_ROWS: usize = 40;
@@ -5199,6 +5233,9 @@ mod tests {
         let url = "https://github.com/winfsp/winfsp/releases/tag/v2.2";
         let wide = super::wide_terminated(url);
         assert_eq!(wide.last(), Some(&0), "Win32 PCWSTR must be NUL-terminated");
-        assert_eq!(&wide[..wide.len() - 1], &url.encode_utf16().collect::<Vec<_>>()[..]);
+        assert_eq!(
+            &wide[..wide.len() - 1],
+            &url.encode_utf16().collect::<Vec<_>>()[..]
+        );
     }
 }

@@ -6,9 +6,9 @@
 //! up the result. No locks are shared with the UI thread.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpui::{Waker, t};
@@ -16,8 +16,8 @@ use cpui::{Waker, t};
 use crate::mount::winfsp_install;
 use crate::update::{self, ReleaseInfo};
 use crate::webdav::{
-    ConnectionProfile, DavClient, DavError, DavItem, ErrorCategory, TreeError, TreeProgressCallback,
-    download_tree, file_name, normalize, safe_segment, upload_tree,
+    ConnectionProfile, DavClient, DavError, DavItem, ErrorCategory, TreeError,
+    TreeProgressCallback, download_tree, file_name, normalize, safe_segment, upload_tree,
 };
 
 /// A single unit of remote work.
@@ -386,9 +386,7 @@ fn execute(job: Job, events: &Sender<Event>, waker: &Waker) -> Option<Event> {
                             );
                         }
                         let summary = match &err {
-                            TreeError::Cancelled => {
-                                t!("status-download-cancelled").to_string()
-                            }
+                            TreeError::Cancelled => t!("status-download-cancelled").to_string(),
                             TreeError::DepthLimit(limit) => {
                                 let normalized = normalize(&remote);
                                 let raw = file_name(&normalized);
@@ -397,12 +395,8 @@ fn execute(job: Job, events: &Sender<Event>, waker: &Waker) -> Option<Event> {
                                 } else {
                                     safe_segment(raw)
                                 };
-                                t!(
-                                    "status-download-depth-limit",
-                                    name = name,
-                                    limit = *limit
-                                )
-                                .to_string()
+                                t!("status-download-depth-limit", name = name, limit = *limit)
+                                    .to_string()
                             }
                             _ => t!(
                                 "status-tree-stopped",
@@ -470,11 +464,7 @@ fn execute(job: Job, events: &Sender<Event>, waker: &Waker) -> Option<Event> {
                 match result {
                     Ok(stats) => {
                         for failure in &stats.failures {
-                            crate::diag::log_json(
-                                "upload-partial",
-                                Some(&id.to_string()),
-                                failure,
-                            );
+                            crate::diag::log_json("upload-partial", Some(&id.to_string()), failure);
                         }
                         let summary = if stats.failures.is_empty() {
                             t!(
@@ -514,12 +504,10 @@ fn execute(job: Job, events: &Sender<Event>, waker: &Waker) -> Option<Event> {
                         }
                         let summary = match &err {
                             TreeError::Cancelled => t!("status-upload-cancelled").to_string(),
-                            TreeError::DepthLimit(limit) => t!(
-                                "status-upload-depth-limit",
-                                name = &name,
-                                limit = *limit
-                            )
-                            .to_string(),
+                            TreeError::DepthLimit(limit) => {
+                                t!("status-upload-depth-limit", name = &name, limit = *limit)
+                                    .to_string()
+                            }
                             _ => t!(
                                 "status-upload-tree-stopped",
                                 path = local.display().to_string(),

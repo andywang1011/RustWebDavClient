@@ -57,8 +57,11 @@ pub fn upload_tree(
     }
     if !local_root.is_dir() {
         return Err(TreeError::Failed {
-            message: t!("err-upload-tree-not-folder", path = local_root.display().to_string())
-                .to_string(),
+            message: t!(
+                "err-upload-tree-not-folder",
+                path = local_root.display().to_string()
+            )
+            .to_string(),
         });
     }
     if let Err(err) = client.ensure_collection(&root_remote) {
@@ -94,7 +97,9 @@ pub fn upload_tree(
         let mut children = match std::fs::read_dir(&dir.local) {
             Ok(entries) => entries.flatten().collect::<Vec<_>>(),
             Err(err) => {
-                stats.failures.push(format!("{}: {}", dir.local.display(), err));
+                stats
+                    .failures
+                    .push(format!("{}: {}", dir.local.display(), err));
                 continue;
             }
         };

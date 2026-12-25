@@ -941,8 +941,10 @@ mod tests {
 
     #[test]
     fn proxy_prefix_applies_to_both_api_and_release_urls() {
-        const API: &str = "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
-        const MSI: &str = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
+        const API: &str =
+            "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
+        const MSI: &str =
+            "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
         assert_eq!(ProxyPreset::Direct.proxied_url("", API, true), API);
         assert_eq!(ProxyPreset::Direct.proxied_url("", MSI, false), MSI);
         assert_eq!(
@@ -963,7 +965,8 @@ mod tests {
 
     #[test]
     fn custom_proxy_prefix_requires_http_scheme_and_normalizes_slashes() {
-        const API: &str = "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
+        const API: &str =
+            "https://api.github.com/repos/andywang1011/RustWebDavClient/releases/latest";
         assert_eq!(
             ProxyPreset::Custom.proxied_url("  https://proxy.example.com/base///  ", API, true),
             format!("https://proxy.example.com/base/{API}")

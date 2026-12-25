@@ -1314,7 +1314,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(4));
             }
             stream
-                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .expect("respond");
         });
 
@@ -1338,7 +1340,10 @@ mod tests {
 
         let reports = reports.lock().unwrap();
         assert_eq!(reports.first(), Some(&(0, data.len() as u64)));
-        assert_eq!(reports.last(), Some(&(data.len() as u64, data.len() as u64)));
+        assert_eq!(
+            reports.last(),
+            Some(&(data.len() as u64, data.len() as u64))
+        );
         assert!(
             reports
                 .iter()
@@ -1381,7 +1386,9 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            let _ = stream.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         });
 
         let profile = ConnectionProfile {
